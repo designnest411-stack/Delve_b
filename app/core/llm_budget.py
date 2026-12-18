@@ -36,7 +36,7 @@ def current_budget() -> ResearchLLMBudget | None:
     return _budget.get()
 
 
-async def reserve_llm_call() -> asyncio.Semaphore | None:
+async def reserve_llm_call() -> asyncio.Semaphore:
     """Reserve a call before it reaches Gemini API; shared across summary tasks."""
     budget = current_budget()
     if budget:

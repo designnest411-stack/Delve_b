@@ -72,6 +72,7 @@ class ResearchState(TypedDict, total=False):
     research_analysis_markdown: str
     final_draft_markdown: str
     final_paper_markdown: str
+    source_markdown: str
     bibliography: list[dict[str, str]]
     claim_to_evidence_map: list[dict[str, Any]]
     debate_rounds: int

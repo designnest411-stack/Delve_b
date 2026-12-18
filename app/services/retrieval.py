@@ -113,11 +113,11 @@ async def fetch_arxiv(query: str, max_results: int = 10) -> list[dict]:
             return papers
 
         results = await asyncio.to_thread(_search)
-        logger.info("ArXiv returned %d papers for '%s'", len(results), query)
+        logger.info("ArXiv returned %d papers", len(results))
         return results
 
     except Exception as e:
-        logger.error("ArXiv fetch failed: %s", e)
+        logger.error("ArXiv fetch failed: %s", type(e).__name__)
         return []
 
 
@@ -167,7 +167,7 @@ async def fetch_semantic_scholar(query: str, max_results: int = 10) -> list[dict
                             arxiv_id=ext_ids.get("ArXiv", ""),
                         ))
 
-                    logger.info("Semantic Scholar returned %d papers for '%s'", len(papers), query)
+                    logger.info("Semantic Scholar returned %d papers", len(papers))
                     return papers
 
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
@@ -187,7 +187,7 @@ async def fetch_semantic_scholar(query: str, max_results: int = 10) -> list[dict
                 return []
 
     except Exception as e:
-        logger.error("Semantic Scholar fetch failed: %s", e)
+        logger.error("Semantic Scholar fetch failed: %s", type(e).__name__)
         return []
 
 
@@ -235,10 +235,10 @@ async def fetch_openalex(query: str, max_results: int = 10) -> list[dict]:
                     citation_count=item.get("cited_by_count", 0),
                 ))
 
-            logger.info("OpenAlex returned %d papers for '%s'", len(papers), query)
+            logger.info("OpenAlex returned %d papers", len(papers))
             return papers
     except Exception as e:
-        logger.error("OpenAlex fetch failed: %s", e)
+        logger.error("OpenAlex fetch failed: %s", type(e).__name__)
         return []
 
 
@@ -298,10 +298,10 @@ async def fetch_crossref(query: str, max_results: int = 10) -> list[dict]:
                     citation_count=int(item.get("is-referenced-by-count", 0) or 0),
                 ))
 
-            logger.info("Crossref returned %d papers for '%s'", len(papers), query)
+            logger.info("Crossref returned %d papers", len(papers))
             return papers
     except Exception as e:
-        logger.error("Crossref fetch failed: %s", e)
+        logger.error("Crossref fetch failed: %s", type(e).__name__)
         return []
 
 
@@ -345,10 +345,10 @@ async def fetch_github_repositories(query: str, max_results: int = 5) -> list[di
                     arxiv_id=item.get("node_id", ""),
                 ))
 
-            logger.info("GitHub returned %d repositories for '%s'", len(repos), query)
+            logger.info("GitHub returned %d repositories", len(repos))
             return repos
     except Exception as e:
-        logger.error("GitHub repository fetch failed: %s", e)
+        logger.error("GitHub repository fetch failed: %s", type(e).__name__)
         return []
 
 
@@ -384,11 +384,11 @@ async def fetch_web_tavily(query: str, api_key: str, max_results: int = 5) -> li
                 url=result.get("url", ""),
             ))
 
-        logger.info("Tavily returned %d results for '%s'", len(papers), query)
+        logger.info("Tavily returned %d results", len(papers))
         return papers
 
     except Exception as e:
-        logger.error("Tavily fetch failed: %s", e)
+        logger.error("Tavily fetch failed: %s", type(e).__name__)
         return []
 
 

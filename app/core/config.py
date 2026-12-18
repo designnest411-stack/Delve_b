@@ -15,10 +15,10 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 class Settings(BaseSettings):
     """Application settings loaded from environment / .env file."""
 
-    # ── LLM (Google Gemini Free Tier Engine) ─────────────────────────────
+    # ── LLM (Google Gemini) ─────────────────────────────
     gemini_api_key: str = Field(
         default="",
-        description="Google Gemini API key from Google AI Studio (Free Tier).",
+        description="Google Gemini API key from Google AI Studio.",
     )
     llm_api_key: str = Field(
         default="",
@@ -30,23 +30,9 @@ class Settings(BaseSettings):
     )
     gemini_primary_model: str = Field(
         default="gemini-3.1-flash-lite",
-        description="Primary workhorse model (15 RPM / 250k TPM / 500 RPD).",
+        description="Model available to the configured Gemini project.",
     )
-    gemini_fallback_models: list[str] = Field(
-        default_factory=lambda: [
-            "gemini-3.5-flash-lite",    # 15 RPM / 250k TPM / 500 RPD (Twin Workhorse)
-            "gemini-flash-lite-latest", # 15 RPM / 250k TPM / 500 RPD (Safety Net Alias)
-            "gemini-3.8-flash",         # 5 RPM / 250k TPM / 20 RPD (Reasoning Fallback)
-            "gemini-3.7-flash",         # 5 RPM / 250k TPM / 20 RPD (Reasoning Fallback)
-            "gemini-3.6-flash",         # 5 RPM / 250k TPM / 20 RPD (Reasoning Fallback)
-            "gemini-3.5-flash",         # 5 RPM / 250k TPM / 20 RPD (Reasoning Fallback)
-        ],
-        description="Priority cascade across verified active free-tier models.",
-    )
-    llm_model: str = Field(
-        default="gemini-3.1-flash-lite",
-        description="Current active model name.",
-    )
+    gemini_fallback_models: list[str] = Field(default_factory=list)
     llm_timeout_seconds: float = Field(
         default=120.0,
         description="Per-request timeout in seconds for Gemini API calls.",
@@ -69,7 +55,7 @@ class Settings(BaseSettings):
 
     # ── Supabase (required for all deployments) ───────────────────────────
     app_environment: str = Field(default="production")
-    frontend_origins: list[str] = Field(default_factory=lambda: [])
+    frontend_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:5173", "http://localhost:5173"])
     supabase_url: str = Field(default="")
     supabase_service_role_key: str = Field(default="")
     supabase_jwt_secret: str = Field(default="")
@@ -78,13 +64,13 @@ class Settings(BaseSettings):
     ws_ticket_secret: str = Field(default="")
 
     # ── Safety limits ─────────────────────────────────────────────────────
-    max_concurrent_jobs_per_user: int = Field(default=10, ge=1, le=50)
-    max_research_jobs_per_day: int = Field(default=25, ge=1, le=100)
+    max_concurrent_jobs_per_user: int = Field(default=2, ge=1, le=50)
+    max_research_jobs_per_day: int = Field(default=15, ge=1, le=100)
     max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1024 * 1024)
     max_upload_pages: int = Field(default=100, ge=1, le=1000)
     max_extracted_text_bytes: int = Field(default=5 * 1024 * 1024, ge=100_000)
     max_documents_per_user: int = Field(default=20, ge=1, le=200)
-    max_llm_calls_per_job: int = Field(default=60, ge=5, le=200)
+    max_llm_calls_per_job: int = Field(default=30, ge=5, le=200)
     max_llm_calls_in_flight: int = Field(default=4, ge=1, le=20)
 
     # ── Server ────────────────────────────────────────────────────────────
@@ -98,9 +84,9 @@ class Settings(BaseSettings):
         "enable_decoding": False,
     }
 
-    @field_validator("frontend_origins", mode="before")
+    @field_validator("frontend_origins", "gemini_fallback_models", mode="before")
     @classmethod
-    def _parse_origins(cls, value):
+    def _parse_csv(cls, value):
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value

@@ -23,15 +23,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.agents import _debate_snippet
@@ -48,10 +47,7 @@ logger = logging.getLogger("research_agent.api.research")
 
 router = APIRouter(prefix="/research", tags=["research"])
 
-ALLOWED_PAPER_FORMATS = {"academic", "ieee", "apa", "acm", "mla"}
-ALLOWED_DEPTHS = {"quick", "standard", "deep"}
 ALLOWED_SOURCES = {"arxiv", "semantic_scholar", "openalex", "crossref", "github_repo", "web_tavily"}
-SAFE_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
 # ── Pydantic Models ───────────────────────────────────────────────────────
@@ -79,10 +75,9 @@ class StartResearchRequest(BaseModel):
     @field_validator("uploaded_paper_ids")
     @classmethod
     def _validate_uploaded_ids(cls, value: list[str]) -> list[str]:
-        bad = [item for item in value if not SAFE_SESSION_ID_RE.fullmatch(item)]
-        if bad:
-            raise ValueError("Uploaded paper ids may only contain letters, numbers, underscores, and hyphens")
-        return value
+        if len(value) > settings.max_documents_per_user:
+            raise ValueError("Too many documents")
+        return list(dict.fromkeys(str(uuid.UUID(item)) for item in value))
 
     @field_validator("include_sources", "exclude_sources")
     @classmethod
@@ -129,65 +124,45 @@ class ResearchChatResponse(BaseModel):
     history: list[ResearchChatMessage]
 
 
-# ── In-memory state (cache for active / recently-run sessions) ────────────
-
-# active_sessions is the runtime cache. Supabase is the authoritative store.
+# Only active attempts live here. Reads always go to the authoritative database.
 active_sessions: dict[str, dict[str, Any]] = {}
 ws_connections: dict[str, list[WebSocket]] = {}
+_workers: dict[str, asyncio.Task] = {}
 
-# Debounced Supabase persist tasks (keyed by session_id)
-_pending_persist_tasks: dict[str, asyncio.Task] = {}
-
-
-# ── Session Validation ────────────────────────────────────────────────────
 
 def _safe_session_segment(session_id: str) -> str:
-    if not session_id or not SAFE_SESSION_ID_RE.fullmatch(session_id):
-        raise HTTPException(status_code=400, detail="Invalid session id")
-    return session_id
-
-
-# ── Supabase Persistence ──────────────────────────────────────────────────
-
-async def _persist_session(session_id: str) -> None:
-    """Upsert a single session to Supabase."""
-    session = active_sessions.get(session_id)
-    if not session or "owner_id" not in session:
-        return
     try:
-        await supabase_repository.upsert_session(session_id, session)
-    except Exception as exc:
-        logger.error("Failed to persist session %s: %s", session_id, exc)
+        return str(uuid.UUID(session_id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid session id") from None
 
 
-async def _persist_session_debounced(session_id: str, delay: float = 0.8) -> None:
-    """Debounced Supabase upsert — cancels any in-flight write before scheduling."""
-    existing = _pending_persist_tasks.get(session_id)
-    if existing and not existing.done():
-        existing.cancel()
+async def _save_progress(session: dict, checkpoint: dict | None = None) -> None:
+    data = {key: session[key] for key in ("current_step", "timeline", "metrics")}
+    if checkpoint:
+        data["checkpoint"] = checkpoint
+    if not await supabase_repository.write_attempt(session, "running", data):
+        raise asyncio.CancelledError
 
-    async def _job() -> None:
+
+async def shutdown_workers() -> None:
+    tasks = list(_workers.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _heartbeat(session: dict, task: asyncio.Task) -> None:
+    while True:
+        await asyncio.sleep(20)
         try:
-            await asyncio.sleep(delay)
-            await _persist_session(session_id)
-        except asyncio.CancelledError:
-            return
-        finally:
-            if _pending_persist_tasks.get(session_id) is asyncio.current_task():
-                _pending_persist_tasks.pop(session_id, None)
-
-    _pending_persist_tasks[session_id] = asyncio.create_task(_job())
-
-
-async def flush_pending_persists() -> None:
-    """Cancel all debounced tasks and force one final flush. Called on shutdown."""
-    for task in list(_pending_persist_tasks.values()):
-        if not task.done():
+            if not await supabase_repository.write_attempt(session, "running"):
+                task.cancel()
+                return
+        except Exception:
+            logger.warning("Lease renewal failed, stopping worker")
             task.cancel()
-    _pending_persist_tasks.clear()
-    # Flush all in-memory sessions to Supabase
-    for session_id in list(active_sessions.keys()):
-        await _persist_session(session_id)
+            return
 
 
 # ── Timeline / Broadcast ──────────────────────────────────────────────────
@@ -239,21 +214,20 @@ async def broadcast_to_session(session_id: str, message: dict[str, Any]) -> None
                 session["current_step"] = step
             if "token_estimate" in data:
                 metrics["token_estimate"] = int(data.get("token_estimate") or 0)
-                metrics["cost_estimate_usd"] = round(metrics["token_estimate"] * 0.00000035, 4)
         _timeline_event(session_id, message)
 
     connections = ws_connections.get(session_id, [])
     dead: list[WebSocket] = []
     for ws in connections:
         try:
-            await ws.send_json(message)
+            await asyncio.wait_for(ws.send_json(message), timeout=3)
         except Exception as exc:
-            logger.debug("WebSocket send failed for session %s, removing dead connection: %s", session_id, exc)
+            logger.debug("WebSocket send failed for session %s, removing dead connection: %s", session_id, type(exc).__name__)
             dead.append(ws)
     for ws in dead:
-        connections.remove(ws)
+        if ws in connections:
+            connections.remove(ws)
 
-    await _persist_session_debounced(session_id)
 
 
 async def _emit_node_status(session_id: str, node: str, message: str, data: dict[str, Any] | None = None) -> None:
@@ -295,19 +269,18 @@ def _build_export_bundle(session_id: str, session: dict[str, Any]) -> dict[str, 
         "duplicate_clusters": result.get("duplicate_clusters", []),
         "source_counts": result.get("source_counts", {}),
     }
-    bibtex_entries = []
-    for idx, b in enumerate(bibliography, start=1):
-        key = f"ref{idx}"
-        bibtex_entries.append(
-            f"@article{{{key}, title={{{b.get('title','')}}}, author={{{b.get('authors','')}}}, "
-            f"year={{{b.get('year','')}}}, url={{{b.get('url','')}}}, doi={{{b.get('doi','')}}}}}"
-        )
+    from app.services.citation_engine import generate_bibtex_database
+    from app.services.manuscript_builder import build_semantic_manuscript
+    doc = build_semantic_manuscript(
+        topic=session["topic"], markdown=result.get("source_markdown") or paper,
+        bibliography_data=bibliography,
+    )
     return {
         "session_id": session_id,
         "markdown": paper,
         "analysis_markdown": analysis,
         "final_draft_markdown": final_draft,
-        "bibtex": "\n\n".join(bibtex_entries),
+        "bibtex": generate_bibtex_database(doc.references),
         "evidence_json": evidence,
         "chat_history": session.get("chat_history", []),
         "timeline": session.get("timeline", []),
@@ -332,11 +305,11 @@ async def run_research_pipeline(
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
         session["finished_at"] = None
         session["controls"] = controls
-        session["run_id"] = session.get("run_id") or str(uuid.uuid4())
-        await _persist_session(session_id)
+        await _save_progress(session)
 
         async def ws_callback(msg: dict[str, Any]) -> None:
-            await broadcast_to_session(session_id, msg)
+            if active_sessions.get(session_id) is session:
+                await broadcast_to_session(session_id, msg)
 
         initial_state: dict[str, Any] = {
             "topic": topic,
@@ -361,31 +334,38 @@ async def run_research_pipeline(
             },
         }
 
-        # Each run gets its own checkpointer. Use SQLite for persistence across retries.
-        config = {"configurable": {"thread_id": session_id, "ws_callback": ws_callback}}
-
-        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
         from app.core.graph import build_research_graph
+        from app.core.agents import debate_should_continue
 
-        await _emit_node_status(session_id, "planner", f"Starting research on: {topic}")
+        # Save only completed stages. Session deletion also removes its checkpoint.
+        checkpoint = session.get("checkpoint") or {}
+        graph = build_research_graph(checkpoint.get("next", "planner"))
+        config = {"configurable": {"ws_callback": ws_callback}, "recursion_limit": 40}
+        next_node = {"planner": "retrieval", "retrieval": "summarizer", "summarizer": "proposer",
+                     "critic": "proposer", "cross_paper": "gap_analysis", "gap_analysis": "paper_architect"}
+        completed = None
+        final_state = {}
+        async for mode, event in graph.astream(checkpoint.get("state", initial_state), config=config,
+                                              stream_mode=["updates", "values"]):
+            if mode == "updates":
+                completed = next(iter(event))
+                continue
+            final_state = event
+            if completed and completed != "paper_architect":
+                if completed == "proposer":
+                    stage = "critic" if debate_should_continue(event) == "critic" else "cross_paper"
+                else:
+                    stage = next_node[completed]
+                await _save_progress(session, {"state": event, "next": stage})
 
-        # Use async SQLite checkpointer for persistent state across retries
-        checkpoint_db = Path(tempfile.gettempdir()) / "delve_checkpoints.db"
-        async with AsyncSqliteSaver.from_conn_string(str(checkpoint_db)) as checkpointer:
-            graph = build_research_graph(checkpointer=checkpointer)
-            
-            current_state = await graph.aget_state(config)
-            if current_state.values:
-                logger.info(f"Resuming session {session_id} from checkpoint")
-                final_state = await graph.ainvoke(None, config=config)
-            else:
-                final_state = await graph.ainvoke(initial_state, config=config)
-
+        if not final_state.get("final_paper_markdown"):
+            raise ValueError("Incomplete research result")
         debate_log = final_state.get("debate_log", [])
         proposer_entries = [d for d in debate_log if isinstance(d, str) and d.startswith("[PROPOSER]")]
         critic_entries = [d for d in debate_log if isinstance(d, str) and d.startswith("[CRITIC]")]
 
         result = {
+            "source_markdown": final_state["source_markdown"],
             "final_paper": final_state.get("final_paper_markdown", ""),
             "research_analysis": final_state.get("research_analysis_markdown", ""),
             "final_draft": final_state.get("final_draft_markdown", final_state.get("final_paper_markdown", "")),
@@ -410,7 +390,6 @@ async def run_research_pipeline(
 
         budget = current_budget()
         measured_tokens = (budget.input_tokens + budget.output_tokens) if budget else 0
-        measured_cost = 0.0  # Google Gemini Free Tier ($0.00 USD)
 
         session.update({
             "status": "complete",
@@ -425,7 +404,6 @@ async def run_research_pipeline(
                 "output_tokens": budget.output_tokens if budget else 0,
                 "cache_read_tokens": budget.cache_read_tokens if budget else 0,
                 "llm_calls": budget.calls if budget else 0,
-                "cost_estimate_usd": measured_cost,
                 "error_count": 0,
             },
         })
@@ -435,11 +413,10 @@ async def run_research_pipeline(
                 "session_id": session_id,
                 "owner_id": session["owner_id"],
                 "agent": "pipeline",
-                "model": settings.llm_model,
+                "model": settings.gemini_primary_model,
                 "input_tokens": budget.input_tokens,
                 "output_tokens": budget.output_tokens,
                 "cache_read_tokens": budget.cache_read_tokens,
-                "estimated_cost_usd": 0,
             })
 
         # Replay debate entries over WebSocket for any connected clients
@@ -466,6 +443,10 @@ async def run_research_pipeline(
                     },
                 })
 
+        if not await supabase_repository.write_attempt(session, "complete", {
+            "result": result, "metrics": session["metrics"], "timeline": session["timeline"],
+        }):
+            raise asyncio.CancelledError
         await broadcast_to_session(session_id, {
             "type": "complete",
             "message": "Research complete! Paper is ready.",
@@ -475,7 +456,6 @@ async def run_research_pipeline(
                 "num_references": len(result["bibliography"]),
                 "node": "complete",
                 "token_estimate": session.get("metrics", {}).get("token_estimate", 0),
-                "cost_estimate_usd": session.get("metrics", {}).get("cost_estimate_usd", 0),
                 "debate_rounds": result.get("debate_rounds", 0),
                 "verified_citations": result.get("verified_citations", 0),
                 "format_compliance_score": (result.get("format_compliance", {}) or {}).get("score", 0.0),
@@ -483,76 +463,51 @@ async def run_research_pipeline(
         })
 
     except asyncio.CancelledError:
-        session = active_sessions.get(session_id)
-        if session:
-            session.update({
-                "status": "cancelled",
-                "current_step": "cancelled",
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-            })
-        await broadcast_to_session(session_id, {
-            "type": "status",
-            "message": "Research cancelled.",
-            "data": {"node": "cancelled"},
-        })
+        # HTTP cancellation already closed the attempt. On shutdown or lease loss
+        # mark an otherwise active attempt interrupted, without reviving it.
+        await supabase_repository.write_attempt(session, "error", {"error": "Worker interrupted. Retry research."})
         raise
-    except Exception as e:
-        logger.error("Research pipeline failed for session %s: %s", session_id, e, exc_info=True)
-        session = active_sessions.get(session_id)
-        if session:
-            session.update({
-                "status": "error",
-                "current_step": "error",
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-                "error": str(e),
+    except Exception as exc:
+        logger.error("Pipeline stopped (%s)", type(exc).__name__)
+        message = "Research could not finish. Check available sources and retry."
+        if await supabase_repository.write_attempt(session, "error", {"error": message}):
+            await broadcast_to_session(session_id, {
+                "type": "error", "message": message, "data": {"node": "error"},
             })
-            session.setdefault("metrics", {})["error_count"] = (
-                int(session["metrics"].get("error_count", 0)) + 1
-            )
-        await broadcast_to_session(session_id, {
-            "type": "error",
-            "message": f"Research failed: {str(e)[:200]}",
-            "data": {"node": "error"},
-        })
     finally:
         if budget_token is not None:
             deactivate_budget(budget_token)
-        try:
-            await _persist_session(session_id)
-        except Exception as exc:
-            logger.error("Final persist failed for session %s: %s", session_id, exc)
 
 
-# ── Session Helpers ───────────────────────────────────────────────────────
-
-async def _get_owned_session(session_id: str, user: AuthenticatedUser) -> dict[str, Any]:
-    """Load a session from in-memory cache or Supabase, enforcing ownership."""
-    _safe_session_segment(session_id)
-    session = active_sessions.get(session_id)
-    if session is not None:
-        if session.get("owner_id") != user.id:
-            raise HTTPException(status_code=403, detail="You do not have access to this session")
-        return session
-    session = await supabase_repository.get_session(session_id, user.id)
+async def _get_owned_session(session_id: str, user: AuthenticatedUser, *, fields: str = "*") -> dict[str, Any]:
+    session = await supabase_repository.get_session(_safe_session_segment(session_id), user.id, fields=fields)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    
-    if session.get("status") in {"running", "queued"}:
-        session["status"] = "error"
-        session["error"] = "Session was interrupted due to server restart. Please retry."
-        try:
-            await supabase_repository.upsert_session(session_id, session)
-        except Exception:
-            pass
-
-    active_sessions[session_id] = session
-    ws_connections.setdefault(session_id, [])
     return session
 
 
-# ── REST Endpoints ────────────────────────────────────────────────────────
+async def _enqueue(session_id: str, owner_id: str, record: dict | None = None, *, resume=False) -> None:
+    attempt = await supabase_repository.enqueue(session_id, owner_id, record, resume=resume)
+    errors = {
+        "conflict": (409, "Only failed or cancelled sessions can be retried"),
+        "documents": (409, "An uploaded document is no longer available"),
+        "daily": (429, "Daily research limit reached"),
+        "busy": (429, "Concurrent research limit reached"),
+    }
+    if attempt in errors:
+        code, message = errors[attempt]
+        raise HTTPException(status_code=code, detail=message)
+
+    task = asyncio.create_task(_run_in_process_job(attempt, session_id, owner_id))
+    _workers[attempt] = task
+
+    def finished(done: asyncio.Task) -> None:
+        _workers.pop(attempt, None)
+        if not done.cancelled() and done.exception():
+            logger.error("Worker failed to persist state (%s)", type(done.exception()).__name__)
+
+    task.add_done_callback(finished)
+
 
 @router.post("/start", response_model=StartResearchResponse)
 async def start_research(
@@ -561,13 +516,6 @@ async def start_research(
 ) -> StartResearchResponse:
     if not request.topic.strip():
         raise HTTPException(status_code=400, detail="Topic cannot be empty")
-
-    await enforce_rate_limit(
-        key=f"research-day:{user.id}", limit=settings.max_research_jobs_per_day,
-        window_seconds=86400, message="Daily research-job limit reached",
-    )
-    if await supabase_repository.count_active_jobs(user.id) >= settings.max_concurrent_jobs_per_user:
-        raise HTTPException(status_code=429, detail="You already have a research job in progress")
 
     if request.uploaded_paper_ids:
         documents = await supabase_repository.get_documents(request.uploaded_paper_ids, user.id)
@@ -592,122 +540,66 @@ async def start_research(
         "include_sources": request.include_sources or [],
         "exclude_sources": request.exclude_sources or [],
     }
-    active_sessions[session_id] = {
-        "owner_id": user.id,
-        "status": "queued",
-        "current_step": "queued",
-        "topic": request.topic,
-        "uploaded_paper_ids": request.uploaded_paper_ids,
-        "controls": controls,
-        "metrics": {"elapsed_seconds": 0, "token_estimate": 0, "cost_estimate_usd": 0, "error_count": 0},
-        "started_at": datetime.now(timezone.utc).isoformat(),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "finished_at": None,
-        "run_id": str(uuid.uuid4()),
-        "timeline": [],
-        "chat_history": [],
-    }
-    ws_connections[session_id] = []
-    await _persist_session(session_id)
-
-    job = await supabase_repository.create_job(session_id, user.id)
-    # Run the research pipeline asynchronously in-process
-    asyncio.create_task(_run_in_process_job(str(job["id"]), session_id, user.id))
-
+    await _enqueue(session_id, user.id, {
+        "topic": request.topic, "uploaded_paper_ids": request.uploaded_paper_ids, "controls": controls,
+    })
     return StartResearchResponse(session_id=session_id, message="Research queued")
 
 
 async def _run_in_process_job(job_id: str, session_id: str, owner_id: str) -> None:
-    """Run a research job in-process as an asynchronous background task."""
-    job = await supabase_repository.claim_job(job_id)
-    if not job:
+    if not await supabase_repository.claim_job(job_id):
         return
-    session = active_sessions.get(session_id) or await supabase_repository.get_session(session_id, owner_id)
-    if not session or session.get("status") == "cancelled":
-        await supabase_repository.finish_job(job_id, "cancelled")
+    session = await supabase_repository.get_session(session_id, owner_id)
+    if not session or session["attempt_id"] != job_id or session["status"] != "queued":
         return
     active_sessions[session_id] = session
-    ws_connections.setdefault(session_id, [])
-    await run_research_pipeline(
-        session_id=session_id,
-        topic=session.get("topic", ""),
-        uploaded_paper_ids=session.get("uploaded_paper_ids", []),
-        controls=session.get("controls", {}),
-    )
-    final_status = active_sessions.get(session_id, {}).get("status", "error")
-    await supabase_repository.finish_job(job_id, "complete" if final_status == "complete" else final_status)
-
+    heartbeat = asyncio.create_task(_heartbeat(session, asyncio.current_task()))
+    try:
+        await run_research_pipeline(session_id, session["topic"], session["uploaded_paper_ids"], session["controls"])
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+        if active_sessions.get(session_id) is session:
+            active_sessions.pop(session_id, None)
 
 
 @router.post("/{session_id}/cancel", response_model=SessionActionResponse)
-async def cancel_session(
-    session_id: str, user: AuthenticatedUser = Depends(get_current_user),
-) -> SessionActionResponse:
+async def cancel_session(session_id: str, user: AuthenticatedUser = Depends(get_current_user)):
     session = await _get_owned_session(session_id, user)
-    session.update({
-        "status": "cancelled",
-        "current_step": "cancelled",
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    })
-    await supabase_repository.cancel_orphaned_jobs(session_id)
-    await _persist_session(session_id)
-    await broadcast_to_session(session_id, {
-        "type": "status",
-        "message": "Research cancelled.",
-        "data": {"node": "cancelled"},
-    })
-    return SessionActionResponse(session_id=session_id, status="cancelled", message="Cancellation requested")
+    if session["status"] != "cancelled":
+        if not await supabase_repository.write_attempt(session, "cancelled"):
+            raise HTTPException(status_code=409, detail="Session is no longer running")
+        task = _workers.get(session["attempt_id"])
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await broadcast_to_session(session_id, {
+            "type": "status", "message": "Research cancelled.", "data": {"node": "cancelled"},
+        })
+    return SessionActionResponse(session_id=session_id, status="cancelled", message="Research cancelled")
 
 
 @router.post("/{session_id}/retry", response_model=SessionActionResponse)
-async def retry_session(
-    session_id: str, user: AuthenticatedUser = Depends(get_current_user),
-) -> SessionActionResponse:
-    session = await _get_owned_session(session_id, user)
-
-    # In dev or on retry, cancel any previous orphaned jobs for this session
-    await supabase_repository.cancel_orphaned_jobs(session_id)
-
-    if await supabase_repository.count_active_jobs(user.id) >= settings.max_concurrent_jobs_per_user:
-        raise HTTPException(status_code=429, detail="You already have a research job in progress")
-
-    # Keep existing run_id, timeline, and chat_history to resume from checkpoint
-    session.update({
-        "status": "queued",
-        "current_step": "queued",
-        "error": None,
-        "finished_at": None,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        # Preserve run_id, timeline, chat_history for checkpoint resumption
-    })
-    await _persist_session(session_id)
-    job = await supabase_repository.create_job(session_id, user.id)
-    asyncio.create_task(_run_in_process_job(str(job["id"]), session_id, user.id))
+async def retry_session(session_id: str, user: AuthenticatedUser = Depends(get_current_user)):
+    await _get_owned_session(session_id, user)
+    await _enqueue(session_id, user.id)
     return SessionActionResponse(session_id=session_id, status="queued", message="Retry queued")
 
 
 @router.post("/{session_id}/resume", response_model=SessionActionResponse)
-async def resume_session(
-    session_id: str, user: AuthenticatedUser = Depends(get_current_user),
-) -> SessionActionResponse:
-    session = await _get_owned_session(session_id, user)
-    if session.get("status") not in {"cancelled", "error"}:
-        raise HTTPException(status_code=400, detail="Only cancelled/error sessions can be resumed")
-    return await retry_session(session_id, user)
+async def resume_session(session_id: str, user: AuthenticatedUser = Depends(get_current_user)):
+    await _get_owned_session(session_id, user)
+    await _enqueue(session_id, user.id, resume=True)
+    return SessionActionResponse(session_id=session_id, status="queued", message="Resume queued")
 
 
 @router.delete("/{session_id}", response_model=SessionActionResponse)
-async def delete_session(
-    session_id: str, user: AuthenticatedUser = Depends(get_current_user),
-) -> SessionActionResponse:
+async def delete_session(session_id: str, user: AuthenticatedUser = Depends(get_current_user)):
     await _get_owned_session(session_id, user)
-    active_sessions.pop(session_id, None)
-    ws_connections.pop(session_id, None)
-    task = _pending_persist_tasks.pop(session_id, None)
-    if task and not task.done():
-        task.cancel()
-    await supabase_repository.delete_session(session_id, user.id)
+    if not await supabase_repository.delete_session(session_id, user.id):
+        raise HTTPException(status_code=409, detail="Cancel running research before deleting it")
+    for socket in ws_connections.pop(session_id, []):
+        await socket.close()
     return SessionActionResponse(session_id=session_id, status="deleted", message="Session deleted")
 
 
@@ -729,7 +621,7 @@ async def create_session_ws_ticket(
     session_id: str, user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, str]:
     """Return a 60-second HMAC ticket for WebSocket auth (never expose Supabase JWT in WS URL)."""
-    await _get_owned_session(session_id, user)
+    await _get_owned_session(session_id, user, fields="id")
     return {"ticket": create_ws_ticket(user_id=user.id, session_id=session_id), "expires_in": "60"}
 
 
@@ -737,7 +629,10 @@ async def create_session_ws_ticket(
 async def get_session_detail(
     session_id: str, user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    session = await _get_owned_session(session_id, user)
+    session = await _get_owned_session(
+        session_id, user, fields="id,topic,status,current_step,started_at,finished_at,error,metrics,"
+        "controls,uploaded_paper_ids,source_counts:result->source_counts,duplicate_clusters:result->duplicate_clusters",
+    )
     metrics = session.get("metrics", {})
     return {
         "session_id": session_id,
@@ -747,12 +642,11 @@ async def get_session_detail(
         "started_at": session.get("started_at"),
         "finished_at": session.get("finished_at"),
         "elapsed_seconds": _session_elapsed_seconds(session),
-        "source_counts": session.get("result", {}).get("source_counts", {}),
-        "duplicate_clusters": session.get("result", {}).get("duplicate_clusters", []),
+        "source_counts": session.get("source_counts") or {},
+        "duplicate_clusters": session.get("duplicate_clusters") or [],
         "error": session.get("error"),
         "error_badge": "none" if not session.get("error") else "present",
         "token_estimate": metrics.get("token_estimate", 0),
-        "cost_estimate_usd": metrics.get("cost_estimate_usd", 0),
         "controls": session.get("controls", {}),
         "uploaded_paper_ids": session.get("uploaded_paper_ids", []),
         "resource_files": [],
@@ -882,7 +776,7 @@ async def chat_with_research(
         del history[: len(history) - 80]
 
     session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await _persist_session_debounced(session_id, delay=0.2)
+    await supabase_repository.save_chat(session_id, user.id, history)
 
     return ResearchChatResponse(
         session_id=session_id,
@@ -902,7 +796,7 @@ async def chat_with_research(
 async def get_timeline(
     session_id: str, user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    session = await _get_owned_session(session_id, user)
+    session = await _get_owned_session(session_id, user, fields="timeline")
     return {"session_id": session_id, "timeline": session.get("timeline", [])}
 
 
@@ -913,128 +807,81 @@ async def export_session_bundle(
     session = await _get_owned_session(session_id, user)
     if session.get("status") != "complete":
         raise HTTPException(status_code=400, detail="Session not complete")
-    return _build_export_bundle(session_id, session)
+    async with _export_slots:
+        return await asyncio.to_thread(_build_export_bundle, session_id, session)
+
+
+_export_slots = asyncio.Semaphore(2)
+
+
+def _render_download(session: dict, style: str, latex: bool) -> bytes:
+    """Keep every intermediate file inside the worker's temporary directory."""
+    import zipfile
+    from app.services.document_qa import validate_and_repair_manuscript
+    from app.services.latex_exporter import export_latex_bundle
+    from app.services.manuscript_builder import build_semantic_manuscript
+
+    result = session["result"]
+    markdown = result.get("source_markdown") or result.get("final_draft") or result.get("final_paper")
+    if not markdown:
+        raise ValueError("Missing manuscript")
+    with tempfile.TemporaryDirectory(prefix="delve_export_") as tmp:
+        folder = Path(tmp)
+        options = dict(
+            topic=session["topic"], paper_format=style,
+            paper_type=session["controls"].get("paper_type", "experimental"),
+            resource_dir=folder, bibliography_data=result.get("bibliography", []),
+        )
+        if not latex:
+            return generate_research_pdf(
+                session_id=session["id"], final_markdown=markdown, analysis_markdown="",
+                out_path=folder / "paper.pdf", **options,
+            ).read_bytes()
+        doc = build_semantic_manuscript(markdown=markdown, **options)
+        doc, qa = validate_and_repair_manuscript(doc)
+        if not qa.passed:
+            raise ValueError("Unresolved source references")
+        export_latex_bundle(doc, folder)
+        with zipfile.ZipFile(folder / "paper.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in ("main.tex", "refs.bib"):
+                archive.write(folder / name, arcname=name)
+        return (folder / "paper.zip").read_bytes()
+
+
+async def _download(session_id: str, user: AuthenticatedUser, style: str | None, *, latex: bool):
+    session = await _get_owned_session(session_id, user)
+    if session["status"] != "complete":
+        raise HTTPException(status_code=409, detail="Paper is not ready")
+    await enforce_rate_limit(key=f"exports:{user.id}", limit=30, window_seconds=3600,
+                             message="Hourly download limit reached")
+    style = (style or session.get("controls", {}).get("paper_format") or "ieee").lower()
+    if style not in {"ieee", "acm", "apa", "mla"}:
+        style = "ieee"
+    try:
+        async with _export_slots:
+            content = await asyncio.to_thread(_render_download, session, style, latex)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Check the manuscript and citation sources before exporting.") from exc
+    except Exception as exc:
+        logger.error("Export failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Could not prepare the download") from exc
+    ext = "zip" if latex else "pdf"
+    return Response(content, media_type=f"application/{ext}", headers={
+        "Content-Disposition": f'attachment; filename="paper-{style}.{ext}"',
+        "Cache-Control": "private, no-store",
+    })
 
 
 @router.get("/{session_id}/paper.pdf")
-async def download_paper_pdf(
-    session_id: str,
-    format: str | None = None,
-    user: AuthenticatedUser = Depends(get_current_user),
-) -> FileResponse:
-    session = await _get_owned_session(session_id, user)
-    if session.get("status") != "complete":
-        raise HTTPException(status_code=400, detail=f"Session is {session.get('status')}, paper not ready")
-
-    result = session.get("result", {}) or {}
-    analysis = str(result.get("research_analysis", "") or "")
-    final_draft = str(result.get("final_draft", result.get("final_paper", "")) or "")
-    if not final_draft and not analysis:
-        raise HTTPException(status_code=404, detail="No paper content available for PDF export")
-
-    # Determine requested publication format (query param overrides session setting)
-    chosen_format = str(
-        format
-        or session.get("controls", {}).get("paper_format")
-        or session.get("paper_format")
-        or "ieee"
-    ).lower().strip()
-    if chosen_format not in {"ieee", "acm", "apa", "mla"}:
-        chosen_format = "ieee"
-
-    # Write to an isolated temp directory; ephemeral on Render which is intentional.
-    tmp_dir = Path(tempfile.mkdtemp(prefix="research_pdf_"))
-    out_path = tmp_dir / f"research_paper_{chosen_format}.pdf"
-    try:
-        await asyncio.to_thread(
-            generate_research_pdf,
-            topic=session.get("topic", "Research Paper"),
-            session_id=session_id,
-            analysis_markdown=analysis,
-            final_markdown=final_draft,
-            out_path=out_path,
-            resource_dir=tmp_dir,
-            paper_format=chosen_format,
-            bibliography_data=result.get("bibliography", []),
-        )
-    except Exception as exc:
-        logger.error("generate_research_pdf failed for session %s (%s): %s", session_id, chosen_format, exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"PDF generation failed: {exc}")
-
-    safe_topic = re.sub(r"[^a-zA-Z0-9_\-]+", "_", session.get("topic", "paper")).strip("_")[:35] or "paper"
-    return FileResponse(
-        path=str(out_path),
-        filename=f"{safe_topic}-{chosen_format.upper()}-{session_id[:8]}.pdf",
-        media_type="application/pdf",
-    )
+async def download_paper_pdf(session_id: str, format: str | None = None,
+                             user: AuthenticatedUser = Depends(get_current_user)):
+    return await _download(session_id, user, format, latex=False)
 
 
 @router.get("/{session_id}/latex")
-async def download_paper_latex(
-    session_id: str,
-    format: str | None = None,
-    user: AuthenticatedUser = Depends(get_current_user),
-) -> FileResponse:
-    import zipfile
-    session = await _get_owned_session(session_id, user)
-    if session.get("status") != "complete":
-        raise HTTPException(status_code=400, detail=f"Session is {session.get('status')}, paper not ready")
-
-    result = session.get("result", {}) or {}
-    analysis = str(result.get("research_analysis", "") or "")
-    final_draft = str(result.get("final_draft", result.get("final_paper", "")) or "")
-    if not final_draft and not analysis:
-        raise HTTPException(status_code=404, detail="No paper content available for LaTeX export")
-
-    chosen_format = str(
-        format
-        or session.get("controls", {}).get("paper_format")
-        or session.get("paper_format")
-        or "ieee"
-    ).lower().strip()
-    if chosen_format not in {"ieee", "acm", "apa", "mla"}:
-        chosen_format = "ieee"
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="research_latex_"))
-    bundle_dir = tmp_dir / "manuscript"
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        from app.services.manuscript_builder import build_semantic_manuscript
-        from app.services.latex_exporter import export_latex_bundle
-        from app.services.pdf_export import _generate_academic_figures
-
-        # Proactively generate figure assets
-        try:
-            _generate_academic_figures(bundle_dir, session.get("topic", "Research Paper"), final_draft or analysis)
-        except Exception:
-            pass
-
-        doc = build_semantic_manuscript(
-            topic=session.get("topic", "Research Paper"),
-            markdown=final_draft or analysis,
-            paper_format=chosen_format,
-            bibliography_data=result.get("bibliography", []),
-            resource_dir=bundle_dir,
-        )
-        export_latex_bundle(doc, bundle_dir)
-
-        # Create zip bundle
-        zip_path = tmp_dir / f"{chosen_format}_bundle.zip"
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zip_f:
-            for file_path in bundle_dir.iterdir():
-                if file_path.is_file():
-                    zip_f.write(file_path, arcname=file_path.name)
-
-        safe_topic = re.sub(r"[^a-zA-Z0-9_\-]+", "_", session.get("topic", "paper")).strip("_")[:35] or "paper"
-        return FileResponse(
-            path=str(zip_path),
-            filename=f"{safe_topic}-{chosen_format.upper()}-LaTeX.zip",
-            media_type="application/zip",
-        )
-    except Exception as exc:
-        logger.error("LaTeX export failed for session %s: %s", session_id, exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"LaTeX export failed: {exc}")
+async def download_paper_latex(session_id: str, format: str | None = None,
+                               user: AuthenticatedUser = Depends(get_current_user)):
+    return await _download(session_id, user, format, latex=True)
 
 
 @router.get("/{session_id}/slides")
@@ -1046,12 +893,13 @@ async def get_presentation_slides(
 
 
 @router.get("/sessions/list")
-async def list_sessions(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, list[dict[str, Any]]]:
-    sessions: list[dict[str, Any]] = []
-    for data in await supabase_repository.list_sessions(user.id):
+async def list_sessions(user: AuthenticatedUser = Depends(get_current_user),
+                        limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0)) -> dict:
+    sessions = []
+    rows = await supabase_repository.list_sessions(user.id, limit + 1, offset)
+    for data in rows[:limit]:
         sid = str(data["id"])
-        raw_status = data.get("status", "unknown")
-        effective_status = "error" if raw_status in {"running", "queued"} and sid not in active_sessions else raw_status
+        effective_status = data["status"]
         sessions.append({
             "session_id": sid,
             "topic": data.get("topic", ""),
@@ -1060,35 +908,21 @@ async def list_sessions(user: AuthenticatedUser = Depends(get_current_user)) -> 
             "created_at": data.get("started_at", ""),
             "updated_at": data.get("updated_at", ""),
             "token_estimate": data.get("metrics", {}).get("token_estimate", 0),
-            "cost_estimate_usd": data.get("metrics", {}).get("cost_estimate_usd", 0),
         })
     # DB already returns sessions ordered by updated_at DESC via PostgREST `order` param.
-    return {"sessions": sessions}
+    return {"sessions": sessions, "has_more": len(rows) > limit}
 
 
 @router.get("/quota")
 async def get_quota(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
-    """Get user's paper generation quota information (unlimited)."""
+    """Lifetime completions are unlimited. Admission limits still apply to starts."""
     try:
-        sessions = await supabase_repository.list_sessions(user.id)
-        count = len(sessions)
-        last_paper = sessions[0].get("started_at") if sessions else None
-        return {
-            "papers_generated": count,
-            "papers_allowed": -1,
-            "papers_remaining": 999999,
-            "last_paper_at": last_paper,
-            "has_quota": True,
-            "unlimited": True,
-        }
+        counts = await supabase_repository.get_quota(user.id)
     except Exception as exc:
-        logger.warning("Failed to get quota info for user %s: %s", user.id, exc)
-        return {
-            "papers_generated": 0,
-            "papers_allowed": -1,
-            "papers_remaining": 999999,
-            "last_paper_at": None,
-            "has_quota": True,
-            "unlimited": True,
-        }
-
+        raise HTTPException(503, "Paper count unavailable") from exc
+    return {
+        "papers_generated": counts.get("papers_generated", 0),
+        "last_paper_at": counts.get("last_paper_at"),
+        "papers_allowed": None, "papers_remaining": None,
+        "has_quota": True, "unlimited": True,
+    }

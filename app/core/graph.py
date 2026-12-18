@@ -28,7 +28,7 @@ from app.core.agents import (
 logger = logging.getLogger("research_agent.graph")
 
 
-def build_research_graph(checkpointer: Any = None) -> Any:
+def build_research_graph(start: str = "planner") -> Any:
     """
     Build and compile the Delve research graph.
 
@@ -49,7 +49,7 @@ def build_research_graph(checkpointer: Any = None) -> Any:
     graph.add_node("paper_architect", paper_architect_node)
 
     # ── Set entry point ───────────────────────────────────────────────────
-    graph.set_entry_point("planner")
+    graph.set_entry_point(start)
 
     # ── Linear edges ──────────────────────────────────────────────────────
     graph.add_edge("planner", "retrieval")
@@ -77,5 +77,4 @@ def build_research_graph(checkpointer: Any = None) -> Any:
     logger.info("Research graph built successfully")
 
     # Compile and return
-    compiled = graph.compile(checkpointer=checkpointer)
-    return compiled
+    return graph.compile()

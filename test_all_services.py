@@ -8,7 +8,6 @@ Validates end-to-end connectivity across:
 """
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 import httpx
@@ -28,7 +27,8 @@ async def test_tavily():
     print("1. TESTING TAVILY SEARCH API")
     print("=" * 60)
     key = settings.tavily_api_key
-    print(f"Key configured: {key[:8]}...{key[-4:] if len(key)>12 else ''} (length: {len(key)})")
+    if not key:
+        return None, "Optional provider disabled"
     
     try:
         from tavily import AsyncTavilyClient
@@ -43,37 +43,34 @@ async def test_tavily():
         print(f"[OK] fetch_web_tavily returned {len(retrieval_res)} standardized paper/web dicts.")
         return True, "Tavily search is operational."
     except Exception as e:
-        print(f"[FAIL] Tavily test failed: {e}")
-        return False, str(e)
+        print(f"[FAIL] Tavily test failed: {type(e).__name__}")
+        return False, type(e).__name__
 
 async def test_llm():
     print("\n" + "=" * 60)
     print("2. TESTING GEMINI LLM API")
     print("=" * 60)
-    key = settings.gemini_api_key
     model = settings.gemini_primary_model
-    print(f"Key configured: {key[:8]}...{key[-4:] if len(key)>12 else ''} (length: {len(key)})")
     print(f"Primary model: {model}")
     print(f"Fallback cascade: {settings.gemini_fallback_models}")
 
     try:
         valid = await llm_client.validate_api_key()
-        print(f"llm_client.validate_api_key() result: {valid}")
+        if not valid:
+            return False, "Primary model unavailable"
         prompt = "Provide a 1-sentence confirmation that the Gemini engine is online and ready for research."
         resp = await llm_client.generate_content(prompt)
         print(f"[OK] Gemini response received:\n   \"{resp.strip()}\"")
         return True, resp.strip()
     except Exception as e:
-        print(f"[FAIL] Gemini LLM test failed: {e}")
-        return False, str(e)
+        print(f"[FAIL] Gemini LLM test failed: {type(e).__name__}")
+        return False, type(e).__name__
 
 async def test_supabase():
     print("\n" + "=" * 60)
     print("3. TESTING SUPABASE DATABASE & STORAGE")
     print("=" * 60)
-    url = settings.supabase_url
     bucket = settings.supabase_storage_bucket
-    print(f"Supabase URL: {url}")
     print(f"Storage Bucket: {bucket}")
 
     results = {}
@@ -84,17 +81,19 @@ async def test_supabase():
         "research_documents",
         "document_chunks",
         "user_paper_quotas",
+        "research_starts",
+        "used_ws_tickets",
         "llm_usage"
     ]
 
     for table in tables:
         try:
-            rows = await supabase_repository._rest("GET", table, params={"select": "*", "limit": "1"})
-            results[f"table:{table}"] = f"OK (accessible, {len(rows)} sample row(s) inspected)"
+            await supabase_repository._rest("GET", table, params={"select": "*", "limit": "0"})
+            results[f"table:{table}"] = "OK (accessible)"
             print(f"[OK] Table '{table}' accessible.")
         except Exception as e:
-            results[f"table:{table}"] = f"FAIL: {e}"
-            print(f"[FAIL] Table '{table}': {e}")
+            results[f"table:{table}"] = f"FAIL: {type(e).__name__}"
+            print(f"[FAIL] Table '{table}': {type(e).__name__}")
 
     try:
         headers = supabase_repository._headers()
@@ -104,11 +103,11 @@ async def test_supabase():
             results["storage_bucket"] = f"OK (bucket '{bucket}' exists and is reachable)"
             print(f"[OK] Storage bucket '{bucket}' exists and is reachable.")
         else:
-            results["storage_bucket"] = f"Warning: HTTP {resp.status_code} - {resp.text}"
-            print(f"[!] Storage bucket response: {resp.status_code} {resp.text}")
+            results["storage_bucket"] = f"Warning: HTTP {resp.status_code}"
+            print(f"[!] Storage bucket response: {resp.status_code}")
     except Exception as e:
-        results["storage_bucket"] = f"FAIL: {e}"
-        print(f"[FAIL] Storage bucket: {e}")
+        results["storage_bucket"] = f"FAIL: {type(e).__name__}"
+        print(f"[FAIL] Storage bucket: {type(e).__name__}")
 
     return results
 
@@ -120,10 +119,14 @@ async def main():
     print("\n" + "=" * 60)
     print("DIAGNOSTIC SUMMARY")
     print("=" * 60)
-    print(f"Tavily Search: {'PASS' if tavily_ok else 'FAIL'}")
+    print(f"Tavily Search: {'PASS' if tavily_ok else ('SKIP' if tavily_ok is None else 'FAIL')}")
     print(f"Gemini LLM:    {'PASS' if llm_ok else 'FAIL'}")
     all_tables_ok = all(v.startswith("OK") for k, v in db_results.items() if k.startswith("table:"))
     print(f"Supabase DB:   {'PASS' if all_tables_ok else 'FAIL'}")
+
+    if not (tavily_ok is not False and llm_ok and all_tables_ok and db_results.get("storage_bucket", "").startswith("OK")):
+        raise SystemExit(1)
+
 
 if __name__ == "__main__":
     asyncio.run(main())

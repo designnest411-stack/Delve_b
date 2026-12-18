@@ -21,6 +21,7 @@ from app.services.vector_store import vector_store
 logger = logging.getLogger("research_agent.api.upload")
 
 router = APIRouter(prefix="/upload", tags=["upload"])
+_processing = asyncio.Semaphore(1)
 READ_CHUNK_BYTES = 1024 * 1024
 
 
@@ -50,9 +51,14 @@ async def upload_pdf(
         key=f"upload:{user.id}", limit=10, window_seconds=3600,
         message="Hourly upload limit reached",
     )
-    if await supabase_repository.count_documents(user.id) >= settings.max_documents_per_user:
-        raise HTTPException(status_code=429, detail="Document limit reached; delete an existing document first")
+    if _processing.locked():
+        # Multipart parsing already spooled the file. Wait without copying it into RAM.
+        logger.debug("Waiting for PDF worker")
+    async with _processing:
+        return await _process(file, user)
 
+
+async def _process(file: UploadFile, user: AuthenticatedUser):
     contents = bytearray()
     while True:
         chunk = await file.read(READ_CHUNK_BYTES)
@@ -71,82 +77,59 @@ async def upload_pdf(
     file_id = str(uuid.uuid4())
     storage_path = f"{user.id}/uploads/{file_id}.pdf"
 
+    if not await supabase_repository.reserve_document(file_id, user.id, file.filename[:255], len(contents)):
+        raise HTTPException(status_code=429, detail="Delete a saved document before adding another")
+    completed = False
     try:
+        pages = await inspect_pdf(bytes(contents), settings.max_upload_pages, settings.max_extracted_text_bytes)
+        chunks = [(page, chunk) for page, text in enumerate(pages, 1) for chunk in chunk_text(text)]
+        if not chunks:
+            raise ValueError("No readable text in this PDF")
         await supabase_repository.put_document(
             path=storage_path, content=bytes(contents), content_type="application/pdf"
         )
-        await supabase_repository.create_document({
-            "id": file_id,
-            "owner_id": user.id,
-            "filename": file.filename,
-            "storage_path": storage_path,
-            "size_bytes": len(contents),
-            "status": "processing",
-        })
-
-        page_count, text = await asyncio.to_thread(
-            inspect_pdf,
-            bytes(contents),
-            max_pages=settings.max_upload_pages,
-            max_characters=settings.max_extracted_text_bytes,
-        )
-
-        if not text.strip():
-            raise HTTPException(status_code=400, detail="Could not extract text from PDF")
-
-        # Chunk the text
-        chunks = chunk_text(text)
-
-        if not chunks:
-            raise HTTPException(status_code=400, detail="No text chunks generated from PDF")
-
-        embeddings = await asyncio.to_thread(vector_store.embed, chunks)
-        metadata = {
-            "filename": file.filename,
-            "file_size": len(contents),
-            "page_count": page_count,
-        }
-        await supabase_repository.insert_document_chunks([
-            {
-                "document_id": file_id,
-                "owner_id": user.id,
-                "chunk_index": index,
-                "content": chunk,
-                "metadata": metadata,
-                "embedding": embedding,
-            }
-            for index, (chunk, embedding) in enumerate(zip(chunks, embeddings))
-        ])
-        chunks_stored = len(chunks)
+        for start in range(0, len(chunks), 64):
+            batch = chunks[start:start + 64]
+            embeddings = await asyncio.to_thread(vector_store.embed, [text for _, text in batch])
+            await supabase_repository.insert_document_chunks([
+                {"document_id": file_id, "owner_id": user.id, "chunk_index": index,
+                 "content": text, "metadata": {"filename": file.filename[:255], "page": page,
+                                               "document_id": file_id}, "embedding": vector}
+                for index, ((page, text), vector) in enumerate(zip(batch, embeddings, strict=True), start)
+            ])
+        characters = sum(map(len, pages))
         await supabase_repository.update_document(file_id, user.id, {
-            "status": "ready", "page_count": page_count, "extracted_characters": len(text),
+            "status": "ready", "page_count": len(pages), "extracted_characters": characters,
         })
+        completed = True
+        return UploadResponse(file_id=file_id, filename=file.filename[:255],
+                              chunks_stored=len(chunks), total_characters=characters)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="PDF unreadable or exceeds processing limits") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="PDF processing unavailable") from exc
+    finally:
+        if not completed:
+            try:
+                await supabase_repository.update_document(file_id, user.id, {"status": "error"})
+                await supabase_repository.remove_document(file_id, user.id)
+            except Exception:
+                logger.warning("Upload cleanup pending")
 
-        logger.info("Uploaded PDF '%s' -> %d chunks stored (id: %s)", file.filename, chunks_stored, file_id)
 
-        return UploadResponse(
-            file_id=file_id,
-            filename=file.filename,
-            chunks_stored=chunks_stored,
-            total_characters=len(text),
-        )
+@router.get("/documents")
+async def list_documents(user: AuthenticatedUser = Depends(get_current_user)):
+    return {"documents": await supabase_repository.list_documents(user.id)}
 
-    except HTTPException:
-        try:
-            await supabase_repository.update_document(file_id, user.id, {"status": "error", "error": "PDF validation failed"})
-        except Exception:
-            pass
-        raise
-    except ValueError as e:
-        try:
-            await supabase_repository.update_document(file_id, user.id, {"status": "error", "error": str(e)[:300]})
-        except Exception:
-            pass
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        try:
-            await supabase_repository.update_document(file_id, user.id, {"status": "error", "error": str(e)[:300]})
-        except Exception:
-            pass
-        logger.error("PDF upload failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to process uploaded PDF")
+
+@router.delete("/documents/{doc_id}")
+async def delete_document(doc_id: uuid.UUID, user: AuthenticatedUser = Depends(get_current_user)):
+    try:
+        state = await supabase_repository.remove_document(str(doc_id), user.id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Document cleanup pending. Retry deletion.") from exc
+    if state == "missing":
+        raise HTTPException(status_code=404, detail="Document not found")
+    if state == "busy":
+        raise HTTPException(status_code=409, detail="Cancel or finish active research before deleting this file")
+    return {"status": "deleted"}
