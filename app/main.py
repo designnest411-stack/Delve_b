@@ -113,7 +113,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ResearchAgent API",
     description="Autonomous Multi-Agent Deep Research & Paper Drafting System",
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
 )
 
@@ -178,7 +178,7 @@ async def root():
     return {
         "status": "online",
         "service": "ResearchAgent — Autonomous Multi-Agent Deep Research System",
-        "version": "1.0.0",
+        "version": app.version,
         "docs": "/docs",
     }
 
@@ -267,7 +267,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "ResearchAgent",
-        "version": "1.0.0",
+        "version": app.version,
     }
 
 
