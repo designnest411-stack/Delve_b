@@ -15,6 +15,7 @@ from app.core.auth import AuthenticatedUser, get_current_user
 from app.core.config import settings
 from app.core.rate_limit import enforce_rate_limit
 from app.core.supabase import supabase_repository
+from app.services.upload_evidence import disclaims_results
 from app.services.parsing import inspect_pdf, chunk_text
 from app.services.vector_store import vector_store
 
@@ -82,6 +83,7 @@ async def _process(file: UploadFile, user: AuthenticatedUser):
     completed = False
     try:
         pages = await inspect_pdf(bytes(contents), settings.max_upload_pages, settings.max_extracted_text_bytes)
+        context_only = disclaims_results(" ".join(pages))
         chunks = [(page, chunk) for page, text in enumerate(pages, 1) for chunk in chunk_text(text)]
         if not chunks:
             raise ValueError("No readable text in this PDF")
@@ -94,7 +96,7 @@ async def _process(file: UploadFile, user: AuthenticatedUser):
             await supabase_repository.insert_document_chunks([
                 {"document_id": file_id, "owner_id": user.id, "chunk_index": index,
                  "content": text, "metadata": {"filename": file.filename[:255], "page": page,
-                                               "document_id": file_id}, "embedding": vector}
+                                               "document_id": file_id, "context_only": context_only}, "embedding": vector}
                 for index, ((page, text), vector) in enumerate(zip(batch, embeddings, strict=True), start)
             ])
         characters = sum(map(len, pages))

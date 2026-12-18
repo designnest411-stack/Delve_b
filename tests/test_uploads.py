@@ -39,6 +39,17 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, chunk["metadata"]["page"])
         self.assertEqual(response.json()["file_id"], chunk["document_id"])
 
+    async def test_disclaimer_tags_every_page(self):
+        pages = ["This fictional QA fixture describes a study design.", "The primary outcome is recall."]
+        with patch.object(upload, "inspect_pdf", AsyncMock(return_value=pages)), patch.object(
+            upload.vector_store, "embed", return_value=[[0.1] * 384 for _ in pages]
+        ):
+            response = await self.client.post("/upload/pdf", files={"file": ("demo.pdf", b"%PDF-test")})
+        self.assertEqual(200, response.status_code)
+        chunks = self.repo.insert_document_chunks.await_args.args[0]
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(all(chunk["metadata"]["context_only"] for chunk in chunks))
+
     async def test_delete_is_owner_scoped(self):
         doc = str(uuid4())
         for result, code in [("missing", 404), ("busy", 409), ("deleted", 200)]:

@@ -2,13 +2,13 @@
 import re
 from pathlib import Path
 
-from app.services.citation_engine import generate_bibtex_database
+from app.services.citation_engine import TEX_PUNCTUATION, generate_bibtex_database
 from app.services.format_profiles import FormatProfile, get_profile
 from app.services.manuscript_schema import ManuscriptDocument
 
 _ESCAPE = {c: "\\" + c for c in "&%$#_{}"}
 _ESCAPE.update({"\\": r"\textbackslash{}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}",
-                "–": "--", "—": "---", "≥": r"$\geq$", "≤": r"$\leq$", "×": r"$\times$"})
+                **TEX_PUNCTUATION, "≥": r"$\geq$", "≤": r"$\leq$", "×": r"$\times$"})
 _INLINE = re.compile(r"\[@([\w-]+)\]|\$([^$\n]+)\$|\*\*([^*\n]+)\*\*")
 _MATH_COMMANDS = set("""
 alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi
@@ -36,6 +36,14 @@ def _math(value: str) -> str:
     return value
 
 
+def _tex_key(key: str) -> str:
+    # Some ACM styles print the key verbatim for undated, anonymous sources.
+    # Reserve the encoding prefix so an existing key cannot alias an encoded one.
+    if re.fullmatch(r"[A-Za-z0-9-]+", key) and not key.lower().startswith("delvekey"):
+        return key
+    return "delvekey" + key.encode("utf-8").hex()
+
+
 def _inline(text: str) -> str:
     parts = []
     end = 0
@@ -43,7 +51,7 @@ def _inline(text: str) -> str:
         parts.append(_escape_latex(text[end:match.start()]))
         key, equation, bold = match.groups()
         if key:
-            parts.append(r"\cite{" + key + "}")
+            parts.append(r"\cite{" + _tex_key(key) + "}")
         elif equation:
             parts.append("$" + _math(equation) + "$")
         else:
@@ -119,7 +127,10 @@ def export_latex_bundle(
     profile = get_profile(doc.publication_style)
 
     # 1. Write refs.bib
-    bib_content = generate_bibtex_database(doc.references)
+    bib_content = generate_bibtex_database([
+        source.model_copy(update={"citation_key": _tex_key(source.citation_key)})
+        for source in doc.references
+    ])
     (out_dir / "refs.bib").write_text(bib_content, encoding="utf-8")
 
     # 2. Write main.tex

@@ -41,6 +41,7 @@ from app.core.llm_client import llm_client
 from app.core.rate_limit import enforce_rate_limit
 from app.core.supabase import supabase_repository
 from app.services.pdf_export import generate_research_pdf
+from app.services.upload_evidence import NoOutcomeEvidence, evidence_chunks
 from app.services.supabase_vectors import query_uploaded_documents
 
 logger = logging.getLogger("research_agent.api.research")
@@ -470,6 +471,8 @@ async def run_research_pipeline(
     except Exception as exc:
         logger.error("Pipeline stopped (%s)", type(exc).__name__)
         message = "Research could not finish. Check available sources and retry."
+        if isinstance(exc, NoOutcomeEvidence):
+            message = "Only fictional or no-results material was found. Try a broader question or a PDF reporting findings."
         if await supabase_repository.write_attempt(session, "error", {"error": message}):
             await broadcast_to_session(session_id, {
                 "type": "error", "message": message, "data": {"node": "error"},
@@ -726,9 +729,12 @@ async def chat_with_research(
         chunks = await query_uploaded_documents(
             owner_id=user.id, document_ids=uploaded_ids, query=user_message, n_results=10,
         )
-        if chunks:
-            rag_context = "Relevant excerpts from uploaded documents:\n"
-            for c in chunks:
+        supported = evidence_chunks(chunks)
+        if len(supported) != len(chunks):
+            rag_context = "Some uploads were excluded because they disclaim real results.\n"
+        if supported:
+            rag_context += "Relevant excerpts from uploaded documents:\n"
+            for c in supported:
                 rag_context += f"- {c['text']}\n"
 
     result = session.get("result", {}) or {}

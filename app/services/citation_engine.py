@@ -7,13 +7,16 @@ from typing import Any
 from app.services.manuscript_schema import CitationSource
 
 
+TEX_PUNCTUATION = {"‘": "`", "’": "'", "“": "``", "”": "''", "…": "...", "–": "--", "—": "---"}
+
+
 def clean_bibtex_value(val: Any) -> str:
     """Escape braces and clean BibTeX field strings."""
     value = " ".join(str(val or "").split())
     escapes = {c: "\\" + c for c in "&%$#_"}
     escapes.update({"\\": r"\textbackslash{}", "{": r"\textbraceleft{}",
                     "}": r"\textbraceright{}", "^": r"\textasciicircum{}",
-                    "~": r"\textasciitilde{}", "–": "--", "—": "---"})
+                    "~": r"\textasciitilde{}", **TEX_PUNCTUATION})
     return "".join(escapes.get(c, c) for c in value)
 
 

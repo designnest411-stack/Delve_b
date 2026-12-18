@@ -15,6 +15,19 @@ class IntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Measured outcome", str(result["paper_summaries"]))
         self.assertIn("original.pdf", str(result["paper_summaries"]))
 
+    async def test_no_results_disclaimer_applies_to_whole_document(self):
+        chunks = [
+            {"text": "The primary outcome is recall after seven days.", "metadata": {"document_id": "demo"}},
+            {"text": "No participants, measurements or real results are reported.", "metadata": {"document_id": "demo"}},
+            {"text": "Proposed outcomes", "metadata": {"document_id": "fixture", "context_only": True}},
+        ]
+        with self.assertRaises(agents.NoOutcomeEvidence):
+            await agents.summarizer_node({"vector_results": chunks}, {})
+        chunks.append({"text": "The team reported a measured outcome.", "metadata": {"document_id": "study"}})
+        result = await agents.summarizer_node({"vector_results": chunks}, {})
+        self.assertEqual(len(result["paper_summaries"]), 1)
+        self.assertIn("measured outcome", str(result["paper_summaries"]))
+
     async def test_draft_keeps_key_identity_and_disambiguates(self):
         state = {"topic": "Topic", "paper_format": "ieee", "paper_type": "survey",
                  "paper_summaries": {

@@ -1,4 +1,5 @@
 import io
+import re
 import tempfile
 import unittest
 import zipfile
@@ -62,3 +63,22 @@ class ExportTests(unittest.TestCase):
                     text = "".join(page.extract_text() for page in pdf.pages)
                     self.assertIn("document page", text.lower())
                     self.assertNotIn("[@", text)
+
+    def test_anonymous_keys_and_punctuation_are_tex_safe(self):
+        keys = ["unknownnd_2", "unknownnd2", "delvekey" + "unknownnd_2".encode().hex()]
+        refs = [dict(BIBLIOGRAPHY[0], paper_id=str(i), title=f"Reader’s page {i}",
+                     year="", authors="", citation_key=key, url="", doi="") for i, key in enumerate(keys)]
+        session = {"id": "test", "controls": {}, "topic": TOPIC, "result": {
+            "source_markdown": "# Study\n\n## Methods\n\nReader’s notes " + " ".join(f"[@{k}]" for k in keys),
+            "bibliography": refs,
+        }}
+        for style in ("acm", "apa"):
+            with zipfile.ZipFile(io.BytesIO(_render_download(session, style, True))) as bundle:
+                tex = bundle.read("main.tex").decode()
+                bib = bundle.read("refs.bib").decode()
+                self.assertNotIn("’", tex + bib)
+                self.assertNotIn("unknownnd_2", tex + bib)
+                citations = re.findall(r"\\cite\{([a-z0-9]+)\}", tex)
+                self.assertEqual(len(set(citations)), 3)
+                for key in citations:
+                    self.assertIn("{" + key + ",", bib)
