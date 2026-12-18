@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.services.manuscript_schema import (
-    AuthorAffiliation,
     CitationSource,
     EquationBlock,
     FigureBlock,
@@ -46,16 +45,12 @@ def _extract_abstract(text: str) -> str:
         cleaned = re.sub(r"^[—\-:\s]+", "", cleaned)
         return cleaned.strip()
 
-    # Fallback to first substantive paragraph
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip() and not p.strip().startswith(("#", "*", ">", "|"))]
-    if paragraphs:
-        return paragraphs[0]
-    return "This manuscript provides an autonomous synthesis of recent advances in the specified research domain."
+    return ""
 
 
 def _extract_keywords(text: str, title: str) -> list[str]:
     """Extract keywords or derive them from title."""
-    m = re.search(r"(?:Keywords|Index Terms)[:—\-]\s*(.*?)(?=\n|$)", text, flags=re.IGNORECASE)
+    m = re.search(r"(?:Keywords|Index Terms)(?:\*\*)?\s*[:—\-]?\s*(.*?)(?=\n|$)", text, flags=re.IGNORECASE)
     if m:
         raw = m.group(1).strip().strip(".*_")
         items = [k.strip() for k in re.split(r"[,;]", raw) if k.strip()]
@@ -65,7 +60,7 @@ def _extract_keywords(text: str, title: str) -> list[str]:
     # Derive domain keywords from title
     stop = {"with", "from", "that", "this", "using", "through", "toward", "towards", "based", "under"}
     words = [w.lower() for w in re.findall(r"\b[A-Za-z]{4,}\b", title) if w.lower() not in stop]
-    return list(dict.fromkeys(words))[:5] or ["artificial intelligence", "deep research", "multi-agent synthesis"]
+    return list(dict.fromkeys(words))[:5]
 
 
 def _parse_markdown_table(lines: list[str], table_idx: int) -> Optional[TableBlock]:
@@ -111,6 +106,7 @@ def build_semantic_manuscript(
     topic: str,
     markdown: str,
     paper_format: str = "ieee",
+    paper_type: str = "experimental",
     bibliography_data: list[dict[str, Any]] | None = None,
     resource_dir: Path | None = None,
 ) -> ManuscriptDocument:
@@ -124,25 +120,7 @@ def build_semantic_manuscript(
     if clean_format not in {"ieee", "acm", "apa", "mla"}:
         clean_format = "ieee"
 
-    # Default authors
-    authors = [
-        AuthorAffiliation(
-            name="Autonomous Multi-Agent Synthesis Engine",
-            department="Delve Academic Research",
-            institution="ResearchAgent Core",
-            city="Cambridge",
-            country="USA",
-            email="research@delve.ai",
-        ),
-        AuthorAffiliation(
-            name="Proposer-Critic Deliberation Engine",
-            department="Deep Synthesis Division",
-            institution="Delve Autonomous Institute",
-            city="Oxford",
-            country="UK",
-            email="deliberate@delve.ai",
-        ),
-    ]
+    authors = []
 
     # Parse sections
     sections: list[Section] = []
@@ -313,37 +291,7 @@ def build_semantic_manuscript(
         current_sec.blocks.append(SemanticBlock(type="paragraph", content=" ".join(para_lines)))
 
 
-    # Inject figures if generated in resource_dir
     figures: list[FigureBlock] = []
-    if resource_dir:
-        fig1_p = resource_dir / "figure_1_architecture.png"
-        fig2_p = resource_dir / "figure_2_empirical_radar.png"
-        if fig1_p.exists():
-            fig1 = FigureBlock(
-                id="fig-1",
-                label="fig1",
-                number=1,
-                caption="Architectural framework illustrating multi-agent hypothesis formation, feature integration, and verification flow.",
-                image_path=str(fig1_p),
-                span_columns=False,
-            )
-            figures.append(fig1)
-            # Insert into second section (Methodology / Architecture) if available
-            target_sec = sections[1] if len(sections) > 1 else sections[0]
-            target_sec.blocks.append(SemanticBlock(type="figure", figure=fig1))
-
-        if fig2_p.exists():
-            fig2 = FigureBlock(
-                id="fig-2",
-                label="fig2",
-                number=2,
-                caption="Multi-dimensional empirical evaluation comparing convergence, accuracy, and robust verification across benchmark dimensions.",
-                image_path=str(fig2_p),
-                span_columns=False,
-            )
-            figures.append(fig2)
-            target_sec = sections[2] if len(sections) > 2 else sections[-1]
-            target_sec.blocks.append(SemanticBlock(type="figure", figure=fig2))
 
     # Parse and construct bibliography sources
     ref_sources: list[CitationSource] = []
@@ -358,24 +306,34 @@ def build_semantic_manuscript(
                 clean_key = f"{clean_key}_{idx}"
             seen_keys.add(clean_key)
 
-            authors_raw = item.get("authors", "Author et al.")
+            authors_raw = item.get("authors") or ""
             if isinstance(authors_raw, str):
                 auth_list = [a.strip() for a in authors_raw.split(",") if a.strip()]
             else:
                 auth_list = list(authors_raw)
 
+            venue = item.get("venue")
+            if not venue and item.get("source") not in {
+                "arxiv", "semantic_scholar", "crossref", "openalex", "web_tavily",
+                "github_repo", "uploaded_pdf", "tavily", "github",
+            }:
+                venue = item.get("source")
             ref_sources.append(
                 CitationSource(
                     id=item.get("paper_id") or f"paper_{idx}",
                     citation_key=clean_key,
                     title=item.get("title") or "Academic Source",
-                    authors=auth_list or ["Research Author"],
-                    year=item.get("year") or "2024",
-                    venue=item.get("source") or item.get("venue"),
+                    authors=auth_list,
+                    year=item.get("year") or "n.d.",
+                    venue=venue,
+                    entry_type=item.get("entry_type") or ("article" if venue else "misc"),
+                    volume=str(item["volume"]) if item.get("volume") else None,
+                    pages=str(item["pages"]) if item.get("pages") else None,
+                    issue=str(item["issue"]) if item.get("issue") else None,
                     doi=item.get("doi"),
                     url=item.get("url"),
                     verified=bool(item.get("verified", False)),
-                    confidence=float(item.get("confidence", 0.85)),
+                    confidence=float(item.get("confidence") or 0.0),
                 )
             )
 
@@ -393,7 +351,7 @@ def build_semantic_manuscript(
                     num = m_ref.group(1)
                     raw_content = m_ref.group(2).strip()
                     yr_m = re.search(r"\b(19\d\d|20\d\d)\b", raw_content)
-                    yr = yr_m.group(1) if yr_m else "2024"
+                    yr = yr_m.group(1) if yr_m else "n.d."
                     title_m = re.search(r'["“]([^"”]+)["”]', raw_content)
                     if title_m:
                         ref_title = title_m.group(1).strip()
@@ -402,10 +360,10 @@ def build_semantic_manuscript(
                     else:
                         parts = [p.strip() for p in raw_content.split(",") if p.strip()]
                         ref_title = parts[1] if len(parts) > 1 else parts[0]
-                        auth_part = parts[0] if len(parts) > 1 else "Academic Author"
-                        venue_part = parts[2] if len(parts) > 2 else "Academic Conference Proceedings"
+                        auth_part = parts[0] if len(parts) > 1 else ""
+                        venue_part = parts[2] if len(parts) > 2 else ""
                     
-                    auths = [a.strip() for a in auth_part.split(",") if a.strip()] or [auth_part]
+                    auths = [a.strip() for a in auth_part.split(",") if a.strip()]
                     clean_key = f"ref_{num}"
                     seen_keys.add(clean_key)
                     ref_sources.append(
@@ -415,27 +373,11 @@ def build_semantic_manuscript(
                             title=ref_title,
                             authors=auths,
                             year=yr,
-                            venue=venue_part or "Academic Conference Proceedings",
-                            verified=True,
+                            venue=venue_part or None,
+                            verified=False,
                         )
                     )
 
-
-    # Fallback reference if empty to avoid broken bibliography compile
-    if not ref_sources:
-        ref_sources.append(
-            CitationSource(
-                id="ref_vaswani",
-                citation_key="vaswani2017attention",
-                title="Attention Is All You Need",
-                authors=["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"],
-                year="2017",
-                venue="Advances in Neural Information Processing Systems",
-                volume="30",
-                pages="5998--6008",
-                verified=True,
-            )
-        )
 
     # Collect equations and tables across sections
     all_equations = [blk.equation for sec in sections for blk in sec.blocks if blk.equation]
@@ -449,12 +391,8 @@ def build_semantic_manuscript(
         authors=authors,
         abstract=abstract,
         keywords=keywords,
-        ccs_concepts=[
-            "Computing methodologies -> Artificial intelligence",
-            "Computing methodologies -> Machine learning",
-            "Information systems -> Information retrieval",
-        ],
-        paper_type="experimental",
+        ccs_concepts=[],
+        paper_type=paper_type,
         publication_style=clean_format,  # type: ignore
         sections=sections,
         figures=figures,

@@ -8,19 +8,14 @@ Produces publication-grade PDFs with authentic geometry, typography, and CSL bib
 from __future__ import annotations
 
 import re
-import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import typst
 
 from app.services.citation_engine import generate_bibtex_database
 from app.services.format_profiles import FormatProfile, get_profile
 from app.services.manuscript_schema import (
-    AuthorAffiliation,
-    CitationSource,
-    EquationBlock,
-    FigureBlock,
     ManuscriptDocument,
     Section,
     SemanticBlock,
@@ -320,10 +315,10 @@ class TypstDocumentBuilder:
             header_str = (
                 f'#set page(paper: "{geom.page_size}", '
                 f'margin: (top: {top_in}in, bottom: {bot_in}in, left: {left_in}in, right: {right_in}in), '
-                f'header: [#text(size: 9pt)[{self.doc.running_title.upper()} #h(1fr) #context counter(page).display()]])'
+                f'header: [#text(size: 9pt)[{_escape_typst_text(self.doc.running_title.upper())} #h(1fr) #context counter(page).display()]])'
             )
         elif self.profile.name == "mla":
-            author_last = "Author"
+            author_last = "Draft"
             if self.doc.authors and self.doc.authors[0].name:
                 author_last = self.doc.authors[0].name.split()[-1]
             header_str = (
@@ -366,81 +361,27 @@ class TypstDocumentBuilder:
         p = self.profile
         doc = self.doc
 
-        if p.name == "ieee":
-            self.lines.append("#align(center)[")
-            self.lines.append(f'  #text(size: 24pt, weight: "bold")[{doc.title}]')
-            self.lines.append("  #v(1.2em)")
-            self.lines.append("  #grid(")
-            self.lines.append("    columns: (1fr, 1fr),")
-            self.lines.append("    gutter: 1.5em,")
-            self.lines.append("    align: center,")
-            author1 = doc.authors[0] if doc.authors else AuthorAffiliation()
-            author2 = doc.authors[1] if len(doc.authors) > 1 else AuthorAffiliation(
-                name="ResearchAgent Synthesis Core",
-                department="Autonomous Deliberation Group",
-                institution="Delve Academic Research"
-            )
-            self.lines.append(f'    [{author1.name}\\ #text(size: 9pt, style: "italic")[{author1.department}\\ {author1.institution}]],')
-            self.lines.append(f'    [{author2.name}\\ #text(size: 9pt, style: "italic")[{author2.department}\\ {author2.institution}]]')
-            self.lines.append("  )")
-            self.lines.append("]")
-            self.lines.append("#v(1.2em)")
-
-        elif p.name == "acm":
-            self.lines.append("#align(left)[")
-            self.lines.append(f'  #text(font: ("Linux Biolinum", "Helvetica", "Arial"), size: 18pt, weight: "bold")[{doc.title}]')
-            self.lines.append("  #v(0.8em)")
-            self.lines.append("  #grid(")
-            self.lines.append("    columns: (1fr, 1fr),")
-            self.lines.append("    gutter: 1.5em,")
-            author1 = doc.authors[0] if doc.authors else AuthorAffiliation()
-            author2 = doc.authors[1] if len(doc.authors) > 1 else AuthorAffiliation()
-            self.lines.append(f'    [#strong[{author1.name}]\\ ACM Senior Member\\ {author1.institution}],')
-            self.lines.append(f'    [#strong[{author2.name}]\\ {author2.department}\\ {author2.institution}]')
-            self.lines.append("  )")
-            self.lines.append("]")
-            self.lines.append("#v(1.2em)")
-
-        elif p.name == "apa":
-            self.lines.append("#v(2.0in)")
-            self.lines.append("#align(center)[")
-            self.lines.append(f'  #text(weight: "bold", size: 14pt)[{doc.title}]')
-            self.lines.append("  #v(1.8em)")
-            authors_str = " and ".join(a.name for a in doc.authors) if doc.authors else "ResearchAgent Synthesis Engine"
-            self.lines.append(f'  #text(size: 11.5pt)[{authors_str}]')
-            self.lines.append("  #v(0.6em)")
-            inst_str = doc.authors[0].institution if doc.authors else "Autonomous Deliberation Center"
-            self.lines.append(f'  #text(size: 10.5pt, style: "italic")[{inst_str}]')
-            self.lines.append("  #v(2.0em)")
-            self.lines.append('  #text(size: 10pt)[*Author Note*\\ Delve Multi-Agent Research Platform]')
-            self.lines.append("]")
+        title = _escape_typst_text(doc.title)
+        if p.name == "apa":
+            self.lines.append("#v(2in)")
+        self.lines.append(f'#align(center)[#text(size: 17pt, weight: "bold")[{title}]]')
+        self.lines.append('#v(0.7em)\n#align(center)[#text(size: 9pt)[Delve research draft · Check sources before use]]\n#v(1em)')
+        if p.name == "apa":
             self.lines.append("#pagebreak()")
-
             # Page 2: Abstract
             self.lines.append("#align(center)[#text(weight: \"bold\")[Abstract]]")
-            self.lines.append(f"#set par(first-line-indent: 0pt)")
-            self.lines.append(_format_markdown_prose_for_typst(doc.abstract))
+            self.lines.append("#set par(first-line-indent: 0pt)")
+            self.lines.append(_format_markdown_prose_for_typst(doc.abstract, valid_labels=self.valid_labels))
             if doc.keywords:
-                kw_str = ", ".join(doc.keywords)
+                kw_str = _escape_typst_text(", ".join(doc.keywords))
                 self.lines.append(f'\n#v(1em)\n#h(0.5in) #text(style: "italic")[Keywords:] {kw_str}')
             self.lines.append("#pagebreak()")
 
             # Page 3: Body begins with title
-            self.lines.append(f'#align(center)[#text(weight: "bold")[{doc.title}]]')
+            self.lines.append(f'#align(center)[#text(weight: "bold")[{title}]]')
             self.lines.append('#set par(first-line-indent: 0.5in)')
             self.lines.append("#v(1em)")
 
-        elif p.name == "mla":
-            author_name = doc.authors[0].name if doc.authors else "ResearchAgent"
-            self.lines.append(f"{author_name}\\")
-            self.lines.append("Dr. Research Reviewer\\")
-            self.lines.append("Department of Academic Intelligence\\")
-            pub_date = doc.publication_date or "October 2026"
-            self.lines.append(f"{pub_date}")
-            self.lines.append("#v(1.2em)")
-            self.lines.append(f"#align(center)[{doc.title}]")
-            self.lines.append("#v(1.2em)")
-            self.lines.append('#set par(first-line-indent: 0.5in)')
 
     def _emit_body_content(self) -> None:
         p = self.profile
@@ -453,29 +394,25 @@ class TypstDocumentBuilder:
 
             # IEEE Abstract & Keywords at top of two columns
             if p.name == "ieee":
-                abs_content = _format_markdown_prose_for_typst(doc.abstract)
+                abs_content = _format_markdown_prose_for_typst(doc.abstract, valid_labels=self.valid_labels)
                 self.lines.append(f'#text(weight: "bold", style: "italic")[Abstract]---#text(weight: "bold")[{abs_content}]')
                 if doc.keywords:
-                    kw_str = ", ".join(doc.keywords)
+                    kw_str = _escape_typst_text(", ".join(doc.keywords))
                     self.lines.append(f'\n#v(0.6em)\n#text(weight: "bold", style: "italic")[Index Terms]---#text(style: "italic")[{kw_str}]')
                 self.lines.append("\n#v(1em)\n")
 
             elif p.name == "acm":
-                abs_content = _format_markdown_prose_for_typst(doc.abstract)
+                abs_content = _format_markdown_prose_for_typst(doc.abstract, valid_labels=self.valid_labels)
                 self.lines.append('#text(font: ("Linux Biolinum", "Helvetica"), weight: "bold")[ABSTRACT]\\')
                 self.lines.append(abs_content)
                 if doc.ccs_concepts:
                     ccs_str = "; ".join(doc.ccs_concepts)
-                    self.lines.append(f'\n#v(0.5em)\n#text(font: ("Linux Biolinum", "Helvetica"), weight: "bold")[CCS CONCEPTS]\\')
+                    self.lines.append('\n#v(0.5em)\n#text(font: ("Linux Biolinum", "Helvetica"), weight: "bold")[CCS CONCEPTS]\\')
                     self.lines.append(f"• {ccs_str}")
                 if doc.keywords:
-                    kw_str = ", ".join(doc.keywords)
-                    self.lines.append(f'\n#v(0.5em)\n#text(font: ("Linux Biolinum", "Helvetica"), weight: "bold")[KEYWORDS]\\')
+                    kw_str = _escape_typst_text(", ".join(doc.keywords))
+                    self.lines.append('\n#v(0.5em)\n#text(font: ("Linux Biolinum", "Helvetica"), weight: "bold")[KEYWORDS]\\')
                     self.lines.append(kw_str)
-                # ACM Reference format
-                self.lines.append('\n#v(0.6em)\n#rect(width: 100%, stroke: 0.4pt + luma(180), inset: 6pt)[')
-                self.lines.append(f'  #text(size: 7.5pt)[*ACM Reference Format:*\\ {doc.authors[0].name if doc.authors else "Author"}. 2026. {doc.title}. In *Proceedings of the Autonomous Academic Synthesis Conference (Delve \'26)*.]')
-                self.lines.append(']\n#v(0.8em)\n')
 
         # Sections
         for sec in doc.sections:
@@ -484,7 +421,7 @@ class TypstDocumentBuilder:
     def _emit_section(self, sec: Section) -> None:
         p = self.profile
         level = sec.level
-        title = sec.title
+        title = _escape_typst_text(sec.title, valid_labels=self.valid_labels)
 
         clean_title = re.sub(r"^\d+[\.\)]\s*", "", title).strip()
 

@@ -26,7 +26,7 @@ class CitationSource(BaseModel):
     citation_key: str
     title: str
     authors: list[str] = Field(default_factory=list)
-    year: int | str = "2024"
+    year: int | str = "n.d."
     venue: Optional[str] = None
     volume: Optional[str] = None
     issue: Optional[str] = None
@@ -35,7 +35,7 @@ class CitationSource(BaseModel):
     url: Optional[str] = None
     entry_type: Literal["article", "inproceedings", "book", "misc"] = "article"
     verified: bool = False
-    confidence: float = 0.85
+    confidence: float = 0.0
 
 
 class EquationBlock(BaseModel):

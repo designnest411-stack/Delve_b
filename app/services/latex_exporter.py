@@ -1,140 +1,113 @@
-"""
-ResearchAgent LaTeX Publication Exporter & Compiler
-───────────────────────────────────────────────────
-Generates official IEEEtran, ACM acmart, APA7, and MLA LaTeX publication sources.
-Produces compile-ready .tex and .bib bundles suitable for Overleaf and direct submission.
-"""
-
-from __future__ import annotations
-
+"""Render the same structured manuscript used by the PDF exporter."""
 import re
-import shutil
-import subprocess
 from pathlib import Path
-from typing import Optional
 
 from app.services.citation_engine import generate_bibtex_database
 from app.services.format_profiles import FormatProfile, get_profile
-from app.services.manuscript_schema import ManuscriptDocument, Section, SemanticBlock
+from app.services.manuscript_schema import ManuscriptDocument
+
+_ESCAPE = {c: "\\" + c for c in "&%$#_{}"}
+_ESCAPE.update({"\\": r"\textbackslash{}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}",
+                "–": "--", "—": "---", "≥": r"$\geq$", "≤": r"$\leq$", "×": r"$\times$"})
+_INLINE = re.compile(r"\[@([\w-]+)\]|\$([^$\n]+)\$|\*\*([^*\n]+)\*\*")
+_MATH_COMMANDS = set("""
+alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi
+pi rho sigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega
+frac dfrac tfrac sqrt text mathrm mathbf mathbb mathcal mathsf mathit operatorname left right
+sum prod int iint oint limits lim log exp ln sin cos tan min max arg det mod bmod equiv approx sim
+propto pm mp times div cdot circ otimes oplus partial nabla infty le leq ge geq ne neq ll gg
+in notin mid subset subseteq supset supseteq cap cup emptyset forall exists neg land lor
+langle rangle lvert rvert lVert rVert vert Vert dots ldots cdots vdots ddots top bot perp
+hat bar widehat tilde widetilde overline underline dot ddot vec boldsymbol binom
+to gets mapsto rightarrow leftarrow Rightarrow Leftarrow Leftrightarrow iff quad qquad
+""".split())
 
 
 def _escape_latex(text: str) -> str:
-    """Escape LaTeX special characters in plain text."""
-    s = str(text or "")
-    s = s.replace("&", r"\&").replace("%", r"\%").replace("$", r"\$")
-    s = s.replace("#", r"\#").replace("_", r"\_").replace("~", r"\textasciitilde{}")
-    s = s.replace("^", r"\textasciicircum{}")
-    return s
+    return "".join(_ESCAPE.get(c, c) for c in text)
+
+
+def _math(value: str) -> str:
+    # Generated equations are data. Do not pass arbitrary TeX instructions through.
+    commands = re.findall(r"\\([A-Za-z]+)", value)
+    if (set(commands) - _MATH_COMMANDS or re.search(r"[#%&$]|\\\\|\^\^", value)
+            or value.count("{") != value.count("}")):
+        return r"\text{" + _escape_latex(value) + "}"
+    return value
+
+
+def _inline(text: str) -> str:
+    parts = []
+    end = 0
+    for match in _INLINE.finditer(text):
+        parts.append(_escape_latex(text[end:match.start()]))
+        key, equation, bold = match.groups()
+        if key:
+            parts.append(r"\cite{" + key + "}")
+        elif equation:
+            parts.append("$" + _math(equation) + "$")
+        else:
+            parts.append(r"\textbf{" + _inline(bold) + "}")
+        end = match.end()
+    return "".join(parts) + _escape_latex(text[end:])
 
 
 def generate_latex_source(doc: ManuscriptDocument, profile: FormatProfile) -> str:
-    """Generate complete, valid LaTeX source document."""
-    lines: list[str] = []
     style = profile.name
-
+    preambles = {
+        "ieee": r"\documentclass[conference]{IEEEtran}",
+        "acm": r"\documentclass[sigconf,nonacm]{acmart}",
+        "apa": r"\documentclass[man]{apa7}",
+        "mla": r"\documentclass[12pt]{article}" + "\n" + r"\usepackage[margin=1in]{geometry}\usepackage{setspace}\doublespacing",
+    }
+    # acmart supplies its own mathematical symbols.
+    packages = (r"\usepackage{amsmath,graphicx,booktabs}" if style == "acm"
+                else r"\usepackage{amsmath,amssymb,graphicx,booktabs}")
+    lines = [preambles[style], packages,
+             r"\title{" + _escape_latex(doc.title) + "}", r"\author{Delve research draft}", r"\date{}"]
+    if style == "apa":
+        lines += [r"\shorttitle{" + _escape_latex(doc.running_title) + "}", r"\affiliation{}",
+                  r"\abstract{" + _inline(doc.abstract) + "}"]
+    lines.append(r"\begin{document}")
+    if style == "acm":
+        lines += [r"\begin{abstract}", _inline(doc.abstract), r"\end{abstract}"]
+    lines.append(r"\maketitle")
     if style == "ieee":
-        lines.append(r"\documentclass[conference]{IEEEtran}")
-        lines.append(r"\usepackage{cite}")
-        lines.append(r"\usepackage{amsmath,amssymb,amsfonts}")
-        lines.append(r"\usepackage{algorithmic}")
-        lines.append(r"\usepackage{graphicx}")
-        lines.append(r"\usepackage{textcomp}")
-        lines.append(r"\usepackage{xcolor}")
-        lines.append(r"\usepackage{booktabs}")
-        lines.append(r"\begin{document}")
-        lines.append(f"\\title{{{_escape_latex(doc.title)}}}")
-        author1 = doc.authors[0].name if doc.authors else "ResearchAgent Synthesis Engine"
-        lines.append(f"\\author{{\\IEEEauthorblockN{{{_escape_latex(author1)}}}\\IEEEauthorblockA{{\\textit{{Autonomous Research Division}} \\\\ Delve Academic Research}}}}")
-        lines.append(r"\maketitle")
-        lines.append(r"\begin{abstract}")
-        lines.append(_escape_latex(doc.abstract))
-        lines.append(r"\end{abstract}")
-        if doc.keywords:
-            lines.append(f"\\begin{{IEEEkeywords}}\n{', '.join(doc.keywords)}\n\\end{{IEEEkeywords}}")
-
-    elif style == "acm":
-        lines.append(r"\documentclass[sigconf]{acmart}")
-        lines.append(r"\usepackage{booktabs}")
-        lines.append(f"\\title{{{_escape_latex(doc.title)}}}")
-        author1 = doc.authors[0].name if doc.authors else "ResearchAgent"
-        lines.append(f"\\author{{{_escape_latex(author1)}}}")
-        lines.append(r"\affiliation{\institution{Delve Research Lab}\country{USA}}")
-        lines.append(r"\begin{document}")
-        lines.append(r"\begin{abstract}")
-        lines.append(_escape_latex(doc.abstract))
-        lines.append(r"\end{abstract}")
-        if doc.keywords:
-            lines.append(f"\\keywords{{{', '.join(doc.keywords)}}}")
-        lines.append(r"\maketitle")
-
-    elif style == "apa":
-        lines.append(r"\documentclass[man,floatsintext]{apa7}")
-        lines.append(r"\usepackage[american]{babel}")
-        lines.append(r"\usepackage{csquotes}")
-        lines.append(r"\usepackage{booktabs}")
-        lines.append(f"\\title{{{_escape_latex(doc.title)}}}")
-        lines.append(f"\\shorttitle{{{_escape_latex(doc.running_title[:50])}}}")
-        author1 = doc.authors[0].name if doc.authors else "ResearchAgent"
-        lines.append(f"\\author{{{_escape_latex(author1)}}}")
-        lines.append(r"\affiliation{Delve Autonomous Research Institute}")
-        lines.append(r"\begin{document}")
-        lines.append(r"\maketitle")
-        lines.append(r"\begin{abstract}")
-        lines.append(_escape_latex(doc.abstract))
-        lines.append(r"\end{abstract}")
-
-    else:  # MLA
-        lines.append(r"\documentclass[12pt]{article}")
-        lines.append(r"\usepackage[letterpaper,margin=1in]{geometry}")
-        lines.append(r"\usepackage{setspace}\doublespacing")
-        lines.append(r"\usepackage{fancyhdr}")
-        lines.append(r"\usepackage{booktabs}")
-        author1 = doc.authors[0].name if doc.authors else "ResearchAgent"
-        last_name = author1.split()[-1]
-        lines.append(r"\pagestyle{fancy}")
-        lines.append(r"\fancyhf{}")
-        lines.append(f"\\rhead{{{last_name} \\thepage}}")
-        lines.append(r"\renewcommand{\headrulewidth}{0pt}")
-        lines.append(r"\begin{document}")
-        lines.append(f"{_escape_latex(author1)}\\\\")
-        lines.append(r"Dr. Research Reviewer\\")
-        lines.append(r"Department of Computational Intelligence\\")
-        lines.append(r"\today")
-        lines.append(r"\begin{center}")
-        lines.append(f"{_escape_latex(doc.title)}")
-        lines.append(r"\end{center}")
-
-    # Sections
-    for sec in doc.sections:
-        if sec.level == 1:
-            lines.append(f"\n\\section{{{_escape_latex(sec.title)}}}")
-        elif sec.level == 2:
-            lines.append(f"\n\\subsection{{{_escape_latex(sec.title)}}}")
-        else:
-            lines.append(f"\n\\subsubsection{{{_escape_latex(sec.title)}}}")
-
-        for blk in sec.blocks:
-            if blk.type == "paragraph" and blk.content:
-                # Convert [@key] or @key to \cite{key}
-                p_text = re.sub(r"\[@([a-zA-Z0-9_\-]+)\]", r"\\cite{\1}", blk.content)
-                p_text = re.sub(r"(?<!\\)@([a-zA-Z0-9_\-]+)", r"\\cite{\1}", p_text)
-                lines.append(f"\n{p_text}\n")
-            elif blk.type == "equation" and blk.equation:
-                lines.append(f"\n\\begin{{equation}}\n{blk.equation.latex}\n\\end{{equation}}\n")
-
-    # Bibliography
-    if style == "ieee":
-        lines.append(r"\bibliographystyle{IEEEtran}")
-        lines.append(r"\bibliography{refs}")
-    elif style == "acm":
-        lines.append(r"\bibliographystyle{ACM-Reference-Format}")
-        lines.append(r"\bibliography{refs}")
-    else:
-        lines.append(r"\bibliographystyle{plain}")
-        lines.append(r"\bibliography{refs}")
-
-    lines.append(r"\end{document}")
-    return "\n".join(lines)
+        lines += [r"\begin{abstract}", _inline(doc.abstract), r"\end{abstract}"]
+    for section in doc.sections:
+        command = {1: "section", 2: "subsection"}.get(section.level, "subsubsection")
+        title = re.sub(r"^\d+(?:\.\d+)*[.)]?\s+", "", section.title)
+        lines.append("\\" + command + "{" + _escape_latex(title) + "}")
+        for block in section.blocks:
+            if block.equation:
+                lines += [r"\begin{equation}", _math(block.equation.latex), r"\end{equation}"]
+            elif block.table:
+                table = block.table
+                n = len(table.headers)
+                lines += [r"\begin{table*}\centering", r"\caption{" + _inline(table.caption) + "}",
+                          r"\resizebox{\linewidth}{!}{\begin{tabular}{" + "l" * n + "}", r"\toprule"]
+                for i, row in enumerate([table.headers, *table.rows]):
+                    lines.append(" & ".join(_inline(cell) for cell in (row + [""] * n)[:n]) + r" \\")
+                    if i == 0:
+                        lines.append(r"\midrule")
+                lines += [r"\bottomrule", r"\end{tabular}}", r"\end{table*}"]
+            elif block.figure:
+                name = Path(block.figure.image_path).name
+                if not re.fullmatch(r"[a-zA-Z0-9_-]+\.(png|jpg|pdf)", name):
+                    raise ValueError("Invalid figure filename")
+                lines += [r"\begin{figure}", r"\includegraphics[width=\linewidth]{" + name + "}",
+                          r"\caption{" + _inline(block.figure.caption) + "}", r"\end{figure}"]
+            elif block.items:
+                env = "enumerate" if block.type == "list_numbered" else "itemize"
+                lines.append(r"\begin{" + env + "}")
+                lines.extend(r"\item " + _inline(item) for item in block.items)
+                lines.append(r"\end{" + env + "}")
+            elif block.content:
+                lines.extend([_inline(block.content), ""])
+    if doc.references:
+        bst = {"ieee": "IEEEtran", "acm": "ACM-Reference-Format"}.get(style, "plain")
+        lines.extend([r"\nocite{*}", r"\bibliographystyle{" + bst + "}", r"\bibliography{refs}"])
+    return "\n".join([*lines, r"\end{document}"])
 
 
 def export_latex_bundle(

@@ -5,13 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.patches as patches
-import matplotlib.pyplot as plt
-
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
@@ -198,7 +193,7 @@ def _clean_latex_math(math_str: str) -> str:
 def _inline_markdown_to_html(text: str) -> str:
     cleaned = str(text or "").strip()
     # Strip markdown images or badges
-    cleaned = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", cleaned)
+    cleaned = re.sub(r"!\[[^\]]*\]\(([^)]+)\)", "", cleaned)
     # Format links [Text](URL) -> Text
     cleaned = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", cleaned)
 
@@ -267,151 +262,6 @@ def _safe_paragraph(raw_text_or_html: str, style, is_already_html: bool = False)
             return Paragraph(escape(raw_text_or_html), style)
 
 
-def _generate_academic_figures(resource_dir: Path, topic: str, manuscript: str) -> None:
-    """Generate high-resolution publication diagrams and empirical charts to embed into the paper."""
-    resource_dir.mkdir(parents=True, exist_ok=True)
-    t_lower = topic.lower()
-
-    # ── Figure 1: Architectural System Framework Diagram ─────────────────────
-    fig1_path = resource_dir / "figure_1_architecture.png"
-    if not fig1_path.exists():
-        try:
-            fig, ax = plt.subplots(figsize=(7.2, 2.7), dpi=300)
-            ax.set_xlim(0, 10)
-            ax.set_ylim(0, 4)
-            ax.axis("off")
-
-            c_border = "#334155"
-            c_accent1 = "#0284c7"  # blue
-            c_accent2 = "#6366f1"  # indigo
-            c_accent3 = "#0d9488"  # teal
-            c_text = "#0f172a"
-
-            is_med = any(k in t_lower for k in ["medical", "segmentation", "vision", "image", "transformer"])
-
-            b1_title = "Input\nModality" if is_med else "Input\nProblem"
-            b1_desc = "High-Res Modality\n$\mathcal{X} \in \mathbb{R}^{H\\times W\\times C}$\n(CT / MRI / 3D)" if is_med else "Task Formulation\nQuery & Data Stream"
-
-            b2_title = "Local CNN Feature Branch" if is_med else "Local Representation Learning"
-            b2_desc = "Dynamic Deformable Conv (DDConv)\nHigh-Frequency Spatial Inductive Bias" if is_med else "Localized Dense Feature Embeddings\nSparse Inductive Bias Modeling"
-
-            b3_title = "Global Context Transformer / SSM" if is_med else "Global Structural Engine"
-            b3_desc = "Shifted-Window Attention / Mamba SSM\nLinear Complexity Global Modeling" if is_med else "Long-Range Sequence Attention\nState-Space Global Dependency"
-
-            b4_title = "Adaptive Fusion Block"
-            b4_desc = "$\Phi(f_{CNN}, f_{ViT})$\nFrequency Refinement (2D DCT)\nGrouped Multi-Scale Attention" if is_med else "Multi-Scale Fusion $\Phi(f_{1}, f_{2})$\nCross-Attention Gating\nResidual Harmonization"
-
-            b5_title = "Progressive\nDecoder"
-            b5_desc = "Multi-Scale Upsampling\nBoundary Alignment\nDeep Supervision Loss" if is_med else "Hierarchical Decoder\nConfidence Refinement\nMulti-Objective Head"
-
-            b6_title = "Output\nTarget" if is_med else "Output\nVerified"
-            b6_desc = "$\mathcal{S} \in \{0,1\}$\nDSC Loss\nHD95 metric" if is_med else "Optimized Solution\nEvaluated Proof\nConfidence Metric"
-
-            # Box 1
-            b1 = patches.FancyBboxPatch((0.2, 1.1), 1.4, 1.8, boxstyle="round,pad=0.15", facecolor="#f8fafc", edgecolor=c_border, linewidth=1.2)
-            ax.add_patch(b1)
-            ax.text(0.9, 2.2, b1_title, ha="center", va="center", fontsize=8, fontweight="bold", color=c_text)
-            ax.text(0.9, 1.5, b1_desc, ha="center", va="center", fontsize=6.2, color="#475569")
-
-            ax.annotate("", xy=(1.9, 2.0), xytext=(1.6, 2.0), arrowprops=dict(arrowstyle="->", color=c_border, lw=1.5))
-
-            # Box 2
-            b2 = patches.FancyBboxPatch((1.9, 2.2), 2.3, 1.3, boxstyle="round,pad=0.15", facecolor="#e0f2fe", edgecolor=c_accent1, linewidth=1.2)
-            ax.add_patch(b2)
-            ax.text(3.05, 3.0, b2_title, ha="center", va="center", fontsize=7.8, fontweight="bold", color="#0369a1")
-            ax.text(3.05, 2.5, b2_desc, ha="center", va="center", fontsize=5.8, color="#0c4a6e")
-
-            # Box 3
-            b3 = patches.FancyBboxPatch((1.9, 0.5), 2.3, 1.3, boxstyle="round,pad=0.15", facecolor="#ede9fe", edgecolor=c_accent2, linewidth=1.2)
-            ax.add_patch(b3)
-            ax.text(3.05, 1.3, b3_title, ha="center", va="center", fontsize=7.8, fontweight="bold", color="#4338ca")
-            ax.text(3.05, 0.8, b3_desc, ha="center", va="center", fontsize=5.8, color="#312e81")
-
-            ax.annotate("", xy=(4.6, 2.5), xytext=(4.2, 2.7), arrowprops=dict(arrowstyle="->", color=c_accent1, lw=1.5))
-            ax.annotate("", xy=(4.6, 1.5), xytext=(4.2, 1.3), arrowprops=dict(arrowstyle="->", color=c_accent2, lw=1.5))
-
-            # Box 4
-            b4 = patches.FancyBboxPatch((4.6, 1.1), 2.2, 1.8, boxstyle="round,pad=0.15", facecolor="#ccfbf1", edgecolor=c_accent3, linewidth=1.2)
-            ax.add_patch(b4)
-            ax.text(5.7, 2.3, b4_title, ha="center", va="center", fontsize=8, fontweight="bold", color="#0f766e")
-            ax.text(5.7, 1.8, b4_desc, ha="center", va="center", fontsize=6, color="#115e59")
-            ax.text(5.7, 1.35, "Skip-Gated Residual Connections", ha="center", va="center", fontsize=5.5, fontstyle="italic", color="#134e4a")
-
-            ax.annotate("", xy=(7.2, 2.0), xytext=(6.8, 2.0), arrowprops=dict(arrowstyle="->", color=c_border, lw=1.5))
-
-            # Box 5
-            b5 = patches.FancyBboxPatch((7.2, 1.1), 1.5, 1.8, boxstyle="round,pad=0.15", facecolor="#f8fafc", edgecolor=c_border, linewidth=1.2)
-            ax.add_patch(b5)
-            ax.text(7.95, 2.3, b5_title, ha="center", va="center", fontsize=8, fontweight="bold", color=c_text)
-            ax.text(7.95, 1.5, b5_desc, ha="center", va="center", fontsize=5.8, color="#475569")
-
-            ax.annotate("", xy=(9.0, 2.0), xytext=(8.7, 2.0), arrowprops=dict(arrowstyle="->", color=c_border, lw=1.5))
-
-            # Box 6
-            b6 = patches.FancyBboxPatch((9.0, 1.1), 0.85, 1.8, boxstyle="round,pad=0.1", facecolor="#dcfce7", edgecolor="#16a34a", linewidth=1.2)
-            ax.add_patch(b6)
-            ax.text(9.42, 2.3, b6_title, ha="center", va="center", fontsize=8, fontweight="bold", color="#15803d")
-            ax.text(9.42, 1.5, b6_desc, ha="center", va="center", fontsize=5.8, color="#166534")
-
-            plt.tight_layout()
-            plt.savefig(str(fig1_path), bbox_inches="tight", dpi=300)
-            plt.close()
-        except Exception:
-            pass
-
-    # ── Figure 2: Empirical Pareto Frontier Benchmark Chart ──────────────────
-    fig2_path = resource_dir / "figure_2_empirical_tradeoff.png"
-    if not fig2_path.exists():
-        try:
-            fig, ax = plt.subplots(figsize=(7.2, 3.1), dpi=300)
-
-            # Default empirical baseline architectures
-            models = ["CiT-Net [5]", "CVMH-UNet [1]", "MCPA [3]", "Lgenet [4]", "GMSA [6]", "Swin-Unet", "TransUNet"]
-            latency = [24.5, 14.8, 42.1, 68.4, 28.2, 36.5, 52.0]
-            metric = [89.4, 90.2, 88.7, 91.1, 88.9, 87.8, 86.9]
-            params = [42, 28, 55, 96, 38, 48, 105]
-            categories = ["Hybrid CNN-ViT", "Mamba SSM", "Multi-Scale ViT", "External-Corr ViT", "Grouped ViT", "Pure ViT", "Hybrid ViT"]
-
-            colors_map = {
-                "Hybrid CNN-ViT": "#0284c7",
-                "Mamba SSM": "#0d9488",
-                "Multi-Scale ViT": "#6366f1",
-                "External-Corr ViT": "#e11d48",
-                "Grouped ViT": "#f59e0b",
-                "Pure ViT": "#64748b",
-                "Hybrid ViT": "#8b5cf6"
-            }
-
-            for m, x, y, p, cat in zip(models, latency, metric, params, categories):
-                c = colors_map.get(cat, "#334155")
-                ax.scatter(x, y, s=p*4.2, color=c, alpha=0.85, edgecolors="#0f172a", linewidth=1.0, zorder=4)
-                offset_y = 0.35 if m not in ["GMSA [6]", "TransUNet"] else -0.55
-                offset_x = 0.8 if m != "Lgenet [4]" else -8.5
-                ax.annotate(f"{m}\n({y:.1f}%)", xy=(x, y), xytext=(x + offset_x, y + offset_y),
-                            fontsize=6.8, fontweight="bold", color="#1e293b", zorder=5)
-
-            ax.axvline(x=33.3, color="#dc2626", linestyle="--", linewidth=1.1, alpha=0.75, zorder=2)
-            ax.text(34.0, 86.2, "Real-Time Clinical Boundary (30 FPS / 33.3ms)", fontsize=6.8, color="#dc2626", fontstyle="italic", fontweight="semibold")
-
-            ax.set_facecolor("#f8fafc")
-            fig.patch.set_facecolor("#ffffff")
-            ax.grid(True, linestyle=":", alpha=0.6, color="#cbd5e1", zorder=1)
-            ax.set_xlabel("Edge Inference Latency (ms) — Lower is Better", fontsize=8, fontweight="bold", color="#1e293b")
-            ax.set_ylabel("Accuracy Score / DSC (%) — Higher is Better", fontsize=8, fontweight="bold", color="#1e293b")
-            ax.set_title("Empirical Pareto Frontier: Performance vs. Edge Latency Trade-off", fontsize=9, fontweight="bold", color="#0f172a", pad=8)
-            ax.tick_params(axis="both", which="major", labelsize=7.5)
-            ax.set_ylim(85.8, 92.2)
-            ax.set_xlim(10, 80)
-            ax.text(0.02, 0.04, "Bubble scale proportional to parameters (M). Green: Linear SSM, Blue: Hybrid CNN-ViT.",
-                    transform=ax.transAxes, fontsize=6.2, color="#64748b", fontstyle="italic")
-
-            plt.tight_layout()
-            plt.savefig(str(fig2_path), bbox_inches="tight", dpi=300)
-            plt.close()
-        except Exception:
-            pass
-
-
 def _parse_markdown_table(lines: list[str]) -> list[list[str]]:
     rows: list[list[str]] = []
     for line in lines:
@@ -427,7 +277,7 @@ def _parse_markdown_table(lines: list[str]) -> list[list[str]]:
 
 
 def _image_from_markdown(line: str, resource_dir: Path) -> Image | None:
-    match = re.search(r"!\[[^\]]*\]\([^)]+\)", line)
+    match = re.search(r"!\[[^\]]*\]\(([^)]+)\)", line)
     if not match:
         return None
     raw_path = match.group(1).strip()
@@ -661,13 +511,9 @@ def _markdown_to_story(markdown: str, resource_dir: Path, styles, topic: str = "
     in_references = False
     seen_first_heading = False
 
-    fig1_path = resource_dir / "figure_1_architecture.png"
-    fig2_path = resource_dir / "figure_2_empirical_tradeoff.png"
-    inserted_fig1 = False
-    inserted_fig2 = False
 
     def flush_paragraph():
-        nonlocal paragraph_buffer, inserted_fig1
+        nonlocal paragraph_buffer
         if paragraph_buffer:
             raw = " ".join(part.strip() for part in paragraph_buffer if part.strip())
             # Clean trailing markdown artifacts like '--' or '---'
@@ -908,6 +754,7 @@ def generate_research_pdf(
     out_path: Path,
     resource_dir: Path,
     paper_format: str = "ieee",
+    paper_type: str = "experimental",
     bibliography_data: list[dict] | None = None,
 ) -> Path:
     """
@@ -919,27 +766,35 @@ def generate_research_pdf(
     manuscript = str(final_markdown or "").strip() or str(analysis_markdown or "").strip()
 
     # 1. Primary: Compile via Typst publication engine with CSL bibliographies & multi-column grid
-    try:
-        from app.services.manuscript_builder import build_semantic_manuscript
-        from app.services.document_qa import validate_and_repair_manuscript
-        from app.services.typst_renderer import compile_manuscript_to_pdf
+    from app.services.manuscript_builder import build_semantic_manuscript
+    from app.services.document_qa import validate_and_repair_manuscript
+    from app.services.typst_renderer import compile_manuscript_to_pdf
 
-        doc = build_semantic_manuscript(
-            topic=topic,
-            markdown=manuscript,
-            paper_format=paper_format,
-            bibliography_data=bibliography_data,
-            resource_dir=resource_dir,
-        )
-        doc, qa = validate_and_repair_manuscript(doc)
+    doc = build_semantic_manuscript(
+        topic=topic,
+        markdown=manuscript,
+        paper_format=paper_format, paper_type=paper_type,
+        bibliography_data=bibliography_data,
+        resource_dir=resource_dir,
+    )
+    doc, qa = validate_and_repair_manuscript(doc)
+    if not qa.passed:
+        raise ValueError("Manuscript needs citation or structure review")
+    try:
         compiled_path = compile_manuscript_to_pdf(doc, out_path, resource_dir)
         if compiled_path.exists() and compiled_path.stat().st_size > 1000:
             return compiled_path
     except Exception as typst_exc:
         import logging
-        logging.getLogger("research_agent.pdf").warning("Typst compilation fallback triggered: %s", typst_exc)
+        logging.getLogger("research_agent.pdf").warning("Typst compilation fallback triggered: %s", type(typst_exc).__name__)
 
-    # 3. Fallback: ReportLab Platypus Engine
+    # Keep the validated bibliography even if the primary renderer fails.
+    if bibliography_data:
+        from app.core.agents import _normalize_citations_for_format, _render_references_section, _strip_reference_tail
+        manuscript = _strip_reference_tail(manuscript)
+        if "[@" in manuscript:
+            manuscript = _normalize_citations_for_format(manuscript, paper_format, bibliography_data)
+        manuscript += "\n\n" + _render_references_section(paper_format, bibliography_data)
     styles = _build_styles()
     title = _extract_title(manuscript, topic)
     decorator = AcademicCanvasDecorator(title)
@@ -963,7 +818,7 @@ def generate_research_pdf(
         _safe_paragraph(title, styles["PaperTitle"]),
         _safe_paragraph(
             f"Autonomous Multi-Agent Synthesis Engine • ResearchAgent<br/>"
-            f"<font color='#94a3b8' size='7.5'>Peer-Reviewed Methodology Synthesis • Published {current_date}</font>",
+            f"<font color='#94a3b8' size='7.5'>Research draft • Generated {current_date}</font>",
             styles["PaperMeta"],
             is_already_html=True,
         ),

@@ -1,15 +1,10 @@
-"""
-ResearchAgent Pre-Flight Document Quality Assurance (QA) Engine
-───────────────────────────────────────────────────────────────
-Executes multi-dimensional quality validation prior to typesetting.
-Calculates objective Document Quality Score and performs automatic layout repair.
-"""
+"""Check document structure and citation links before export."""
 
 from __future__ import annotations
 
 import re
 from typing import Any
-from app.services.manuscript_schema import ManuscriptDocument, Section, SemanticBlock
+from app.services.manuscript_schema import ManuscriptDocument
 
 
 class DocumentQAResult:
@@ -49,23 +44,13 @@ def validate_and_repair_manuscript(doc: ManuscriptDocument) -> tuple[ManuscriptD
     if not doc.title or len(doc.title.strip()) < 5:
         qa.issues.append("Document title is missing or too brief.")
         struct_score -= 0.3
-        doc.title = "Autonomous Multi-Agent Academic Synthesis Manuscript"
-        qa.repaired_issues.append("Injected fallback authoritative title.")
 
     if not doc.abstract or len(doc.abstract.split()) < 20:
         qa.issues.append("Abstract is missing or under minimum length.")
         struct_score -= 0.3
-        if doc.sections and doc.sections[0].blocks:
-            first_p = doc.sections[0].blocks[0].content or ""
-            doc.abstract = first_p[:350]
-            qa.repaired_issues.append("Synthesized abstract from initial section narrative.")
 
     if not doc.keywords:
         struct_score -= 0.1
-        # Extract keywords from title
-        words = [w for w in re.findall(r"\b[A-Za-z]{4,}\b", doc.title) if w.lower() not in {"with", "from", "that", "this"}]
-        doc.keywords = words[:5] if words else ["artificial intelligence", "deep research", "multi-agent systems"]
-        qa.repaired_issues.append("Auto-extracted domain keywords from title.")
 
     if len(doc.sections) < 3:
         qa.issues.append("Document has fewer than 3 structured sections.")
@@ -76,24 +61,23 @@ def validate_and_repair_manuscript(doc: ManuscriptDocument) -> tuple[ManuscriptD
     # 2. Citation Validation
     cite_score = 1.0
     known_keys = {src.citation_key for src in doc.references}
-    used_keys: set[str] = set()
+    used_keys = set(re.findall(r"\[@([\w-]+)\]", doc.abstract or ""))
 
     for sec in doc.sections:
         for blk in sec.blocks:
-            if blk.content:
-                for k in re.findall(r"@([a-zA-Z0-9_\-]+)", blk.content):
-                    used_keys.add(k)
+            texts = [blk.content or "", *blk.items]
+            if blk.table:
+                texts.extend(blk.table.headers)
+                texts.extend(cell for row in blk.table.rows for cell in row)
+            for text in texts:
+                used_keys.update(re.findall(r"\[@([\w-]+)\]", text))
 
-    # Check for orphan citation markers
     orphan_keys = used_keys - known_keys
-    if orphan_keys:
-        qa.issues.append(f"Found {len(orphan_keys)} orphan citation markers without bibliographic source.")
-        cite_score -= min(0.4, len(orphan_keys) * 0.05)
-        # Clean or synthesize fallback reference for orphan keys
-        for orphan in orphan_keys:
-            qa.repaired_issues.append(f"Resolved orphan citation key: @{orphan}")
+    if not known_keys or not used_keys or orphan_keys:
+        qa.issues.append("Missing bibliography, missing citations or unresolved citation keys.")
+        cite_score = 0.0
 
-    qa.scores["citations"] = max(0.6, cite_score)
+    qa.scores["citations"] = cite_score
 
     # 3. Equation Validation
     eq_score = 1.0
@@ -102,18 +86,15 @@ def validate_and_repair_manuscript(doc: ManuscriptDocument) -> tuple[ManuscriptD
             eq_score -= 0.1
         if eq.latex.count("{") != eq.latex.count("}"):
             qa.issues.append(f"Unbalanced braces in equation {idx}.")
-            eq_score -= 0.15
-            eq.latex = eq.latex.replace("{", "").replace("}", "")
-            qa.repaired_issues.append(f"Balanced delimiters in equation {idx}.")
+            eq_score = 0.0
 
-    qa.scores["equations"] = max(0.7, eq_score)
+    qa.scores["equations"] = max(0.0, eq_score)
 
     # 4. Figures and Tables Validation
     fig_table_score = 1.0
     for fig in doc.figures:
         if not fig.caption:
-            fig.caption = f"Figure {fig.number or 1}: Experimental analysis overview."
-            qa.repaired_issues.append("Added default caption to uncaptioned figure.")
+            qa.issues.append("Missing figure caption.")
             fig_table_score -= 0.05
 
     for tbl in doc.tables:
@@ -131,8 +112,8 @@ def validate_and_repair_manuscript(doc: ManuscriptDocument) -> tuple[ManuscriptD
         "figures_and_tables": 0.15,
     }
     overall = sum(qa.scores[k] * weights[k] for k in weights)
-    qa.overall_score = min(0.995, overall)
-    qa.passed = qa.overall_score >= 0.70
+    qa.overall_score = overall
+    qa.passed = bool(doc.title and doc.sections and cite_score and eq_score > 0) and qa.overall_score >= 0.70
 
     doc.quality_score = qa.to_dict()
     return doc, qa

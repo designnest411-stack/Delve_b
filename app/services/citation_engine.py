@@ -1,9 +1,4 @@
-"""
-ResearchAgent Citation & Reference Engine
-─────────────────────────────────────────
-Performs citation resolution, BibTeX serialization, and reference deduplication.
-Ensures zero fabricated DOIs and guarantees sequential or alphabetical CSL compliance.
-"""
+"""Serialize supplied source metadata and map known manuscript keys."""
 
 from __future__ import annotations
 
@@ -14,15 +9,12 @@ from app.services.manuscript_schema import CitationSource
 
 def clean_bibtex_value(val: Any) -> str:
     """Escape braces and clean BibTeX field strings."""
-    s = str(val or "").strip()
-    # Replace unicode dashes with standard hyphens
-    s = s.replace("–", "--").replace("—", "---")
-    # Escape unescaped ampersands
-    s = re.sub(r"(?<!\\)&", r"\&", s)
-    # Remove raw braces that are unbalanced
-    if s.count("{") != s.count("}"):
-        s = s.replace("{", "").replace("}", "")
-    return s
+    value = " ".join(str(val or "").split())
+    escapes = {c: "\\" + c for c in "&%$#_"}
+    escapes.update({"\\": r"\textbackslash{}", "{": r"\textbraceleft{}",
+                    "}": r"\textbraceright{}", "^": r"\textasciicircum{}",
+                    "~": r"\textasciitilde{}", "–": "--", "—": "---"})
+    return "".join(escapes.get(c, c) for c in value)
 
 
 def format_bibtex_authors(authors_raw: Any) -> str:
@@ -31,9 +23,9 @@ def format_bibtex_authors(authors_raw: Any) -> str:
         clean_list = [clean_bibtex_value(a) for a in authors_raw if str(a).strip()]
         return " and ".join(clean_list)
     
-    raw = str(authors_raw or "").strip()
+    raw = clean_bibtex_value(authors_raw)
     if not raw:
-        return "Anonymous"
+        return ""
     
     # If already separated by ' and ', normalize whitespace
     if " and " in raw:
@@ -66,16 +58,16 @@ def generate_bibtex_database(sources: list[CitationSource]) -> str:
             clean_key = f"{clean_key}_{idx}"
         seen_keys.add(clean_key)
 
-        entry_type = src.entry_type or "article"
+        entry_type = src.entry_type if re.fullmatch("[a-zA-Z]+", src.entry_type or "") else "article"
         authors = format_bibtex_authors(src.authors)
         title = clean_bibtex_value(src.title)
-        year = str(src.year or "2024")
+        year = str(src.year or "").strip()
 
         lines = [
             f"@{entry_type}{{{clean_key},",
-            f"  author = {{{authors}}},",
+            *([f"  author = {{{authors}}},"] if authors else []),
             f"  title = {{{title}}},",
-            f"  year = {{{year}}},",
+            *([f"  year = {{{year}}},"] if re.fullmatch(r"[0-9]{4}", year) else []),
         ]
 
         if src.venue:
