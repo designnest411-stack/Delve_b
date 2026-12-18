@@ -1,120 +1,51 @@
-# ResearchAgent Backend — Multi-Agent Deep Research Engine
+# Delve API
 
-FastAPI backend service powering autonomous multi-agent academic research, literature synthesis, and publication-grade manuscript typesetting.
+## Setup
 
----
+Use a fresh Python 3.11 or 3.12 environment. From this directory on Windows run the following in PowerShell.
 
-## Architecture & Subsystems
-
-1. **Multi-Agent Orchestration (LangGraph):**
-   - **Research Planner:** Generates multi-angle queries, constraints, and target paper structure.
-   - **Parallel Retrieval:** Queries ArXiv, Semantic Scholar, CrossRef, OpenAlex, PubMed, and Tavily.
-   - **Paper Summarizer:** Extracts methodology, benchmark results, limitations, and key findings.
-   - **Debate & Synthesis Loop:** Proposer ↔ Critic adversarial debate to stress-test claims.
-   - **Cross-Paper Analysis & Gap Discovery:** Identifies consensus, contradictions, and 5-year roadmaps.
-   - **Manuscript Architect:** Drafts 9-section academic publication with formal mathematics and empirical data matrices.
-   - **Citation QA:** Validates inline citation markers and generates clean BibTeX bibliographies.
-
-2. **Typesetting & Export Engine:**
-   - **Typst 0.15 Compiler:** Produces authentic academic PDFs across 4 standards:
-     - `IEEE`: Two-column conference grid with IEEEtran geometry and IEEE CSL references.
-     - `ACM`: Two-column Sigconf proceedings with CCS Concepts and ACM CSL references.
-     - `APA 7th`: Single-column professional manuscript with running head and Author-Date citations.
-     - `MLA 9th`: Single-column double-spaced academic paper with Works Cited.
-   - **LaTeX Exporter:** Packages complete `.tex` manuscript source, `.bib` BibTeX databases, and figures into downloadable `.zip` archives.
-   - **ReportLab Platypus Fallback:** Graceful fallback renderer ensuring 100% PDF generation uptime.
-
-3. **LLM Engine (Google Gemini Free-Tier):**
-   - **Dual-Workhorse Load Balancing:** Dynamically alternates requests between `gemini-3.1-flash-lite` and `gemini-3.5-flash-lite` based on 60-second sliding-window request volume.
-   - **Rate-Pacing Protection:** Guarantees traffic never exceeds Google's 15 RPM cap while delivering a combined **30–45 RPM** and **1,000+ requests per day**.
-   - **1,000,000+ Token Context:** Zero risk of prompt truncation or context window overflow.
-
-4. **Database & Storage (Supabase):**
-   - **PostgreSQL with RLS:** User data isolation on `research_sessions`, `research_jobs`, `document_chunks`, and `llm_usage`.
-   - **pgvector:** 384-dimensional vector similarity search via `match_document_chunks` for uploaded PDF papers.
-   - **Object Storage:** Private `delve-documents` bucket scoped to user directories.
-
----
-
-## Setup & Local Run
-
-```bash
-# 1. Create and activate virtual environment
-python -m venv .venv
-.\.venv\Scripts\activate   # Windows
-# source .venv/bin/activate # macOS/Linux
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Configure environment
-cp .env.example .env
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --only-binary=:all: -r requirements.txt
+python -m pip check
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Edit `backend/.env`:
-```env
-GEMINI_API_KEY=your_gemini_api_key
-GEMINI_PRIMARY_MODEL=gemini-3.1-flash-lite
-TAVILY_API_KEY=your_tavily_api_key
+On Linux use `python3.12 -m venv .venv` and `source .venv/bin/activate`, then run the same pip commands. If an older environment exists, choose a new directory. The API uses ONNX Runtime and the MiniLM tokenizer directly. The first embedding request downloads checksum-verified model files into the service user's cache. The container downloads them during build.
 
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
-SUPABASE_STORAGE_BUCKET=delve-documents
+### Database and storage
 
-WS_TICKET_SECRET=your_32_char_secret
+Apply the SQL files in [supabase/migrations](supabase/migrations) in numerical order, once per project. A new installation needs all six. For an existing installation at 004, back up the database, drain the old service and apply 005 then 006 before starting this version. Verify the private `delve-documents` bucket and pgvector support. Use the same project for Auth, the Data API and Storage.
+
+### Settings
+
+Use [.env.example](.env.example) as the starting point. Keep server secrets outside Git and client builds.
+
+- Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`. Leave `SUPABASE_JWT_SECRET` blank for asymmetric signing keys. Only legacy HS256 deployments need that secret.
+- Set `WS_TICKET_SECRET` to an independent random secret shared by all workers. Generate one privately with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+- Set `GEMINI_API_KEY` and choose a `GEMINI_PRIMARY_MODEL` enabled for your project. Optional `GEMINI_FALLBACK_MODELS` accepts a comma-separated list. Model requests, including retries and startup validation, can incur charges. Consult provider billing for actual costs. Tavily is optional.
+- Set `FRONTEND_ORIGINS` to comma-separated exact origins without a trailing slash. The example allows localhost and 127.0.0.1 on port 5173. Use your HTTPS origins and `APP_ENVIRONMENT=production` in production.
+
+Run `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`. The API process answers `GET /health`. The readiness check at `GET /ready` requires a successful database recovery check and initial model validation. It can return 503 during startup. It does not test every search provider or the storage bucket.
+
+## Jobs and stored data
+
+The default limits allow two simultaneous jobs and 15 starts per account over 24 hours. Retry and resume count as starts. A job allows 30 model requests by default. The four-request concurrency limit applies per API process. Worker heartbeats run every 20 seconds. The recovery task checks every 45 seconds for jobs stale for three minutes. Interrupted jobs can be retried or resumed from a completed stage through `POST /research/{id}/resume`.
+
+Use the Supabase access token as a bearer token. For progress, request `POST /research/{id}/ws-ticket`, open `/ws/{id}` and send the ticket as the first text frame within five seconds. Tickets expire after 60 seconds and work once. Session detail remains authoritative across workers.
+
+Uploaded PDFs are stored separately from research sessions. Default limits are 20 PDFs per account, 20 MiB, 100 pages and 5 MiB of extracted text per PDF. Scanned images require prior OCR. Detaching removes a PDF from the current selection. `DELETE /upload/documents/{id}` removes the indexed passages and stored file, and clears affected checkpoints. Active research must finish or be cancelled first. Failed cleanup is retried. Uploads stuck in processing for an hour are marked for cleanup. Saved documents and completed manuscripts remain until deleted separately. Old exports, backups and legacy SQLite files require separate retention management.
+
+## Tests
+
+```sh
+python -m unittest discover -s tests -v
+python -m pip check
 ```
 
-### Start Server:
-```bash
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
+To test all migrations without cloud credentials, install `@electric-sql/pglite@0.6.3` and `@electric-sql/pglite-pgvector@0.1.3` under a temporary npm prefix. Set `NODE_PATH` to that prefix's `node_modules` and run `node tests/migrations.cjs`. It uses an in-memory database with simulated Supabase roles, Auth and Storage tables.
 
----
+`python test_all_services.py` is an optional **live** diagnostic. It sends provider requests and checks database tables and the bucket. Use staging credentials. It exits unsuccessfully if a required check fails.
 
-## API Endpoints
-
-### Research Lifecycle & Management
-- `POST /research/start` — Start an autonomous research run (`topic`, `depth`, `paper_format`, `paper_type`, `uploaded_paper_ids`).
-- `GET /research/{session_id}/status` — Poll current session status and active agent node.
-- `GET /research/{session_id}/detail` — Comprehensive session breakdown with timeline, token metrics, and gaps.
-- `GET /research/{session_id}/timeline` — Deliberation event log and milestone timeline.
-- `POST /research/{session_id}/cancel` — Cancel an in-progress research session.
-- `POST /research/{session_id}/retry` — Retry an interrupted or failed session.
-- `POST /research/{session_id}/resume` — Resume an active or paused session.
-- `DELETE /research/{session_id}` — Remove a research session and clean up associated records.
-- `GET /research/sessions/list` — List user's historical research sessions.
-- `GET /research/quota` — Inspect user account quota and remaining generation allowances.
-
-### Manuscript, Export & Presentation
-- `GET /research/{session_id}/paper` — Fetch the final manuscript, metadata, and bibliography.
-- `GET /research/{session_id}/paper.pdf?format=ieee` — Download compiled publication PDF (supports `ieee`, `acm`, `apa`, `mla`).
-- `GET /research/{session_id}/latex?format=ieee` — Download complete LaTeX source, `.bib`, and figures `.zip` archive.
-- `GET /research/{session_id}/slides` — Export auto-generated academic presentation slide deck.
-- `GET /research/{session_id}/export` — Export raw manuscript payload in JSON or Markdown.
-
-### Interactive Chat & RAG Document Upload
-- `POST /research/{session_id}/chat` — Multi-turn conversational Q&A grounded in the generated manuscript.
-- `GET /research/{session_id}/chat` — Retrieve session chat history.
-- `POST /upload/pdf` — Upload custom reference PDF documents to Supabase storage and compute vector embeddings.
-- `POST /research/{session_id}/ws-ticket` — Generate short-lived (60s) HMAC ticket for WebSocket streaming.
-- `WS /ws/{session_id}?ticket=...` — Real-time deliberation and node progression stream.
-
----
-
-## Verification & Testing
-
-```bash
-# Test all external services (Tavily search, Gemini LLM with rate pacing, Supabase database & storage)
-python test_all_services.py
-
-# Test compilation of all 4 publication PDF standards (IEEE, ACM, APA 7th, MLA 9th)
-python test_generate_four_papers.py
-```
-
----
-
-## Production Deployment (Render / Docker)
-Configured for automated zero-downtime deployment on Render using `render.yaml` and the root `Dockerfile`:
-- Repository: `https://github.com/designnest411-stack/Delve_b.git`
-- Environment Variables: `GEMINI_API_KEY`, `TAVILY_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `WS_TICKET_SECRET`.
-
+Regenerate the lock from the parent directory with `uv pip compile backend/requirements.in --universal --python-version 3.11 --only-binary :all: --no-annotate -o backend/requirements.txt`. Test the result in a clean environment. The Docker entry point uses `PORT` with a default of 10000.

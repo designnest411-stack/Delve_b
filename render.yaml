@@ -14,21 +14,15 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
-      - key: LLM_API_KEY
-        sync: false
       - key: GEMINI_BASE_URL
         value: https://generativelanguage.googleapis.com/v1beta
       - key: GEMINI_PRIMARY_MODEL
-        value: gemini-3.1-flash-lite
-      - key: LLM_MODEL
         value: gemini-3.1-flash-lite
       - key: TAVILY_API_KEY
         sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: SUPABASE_JWT_SECRET
         sync: false
       - key: SUPABASE_JWT_AUDIENCE
         value: authenticated
