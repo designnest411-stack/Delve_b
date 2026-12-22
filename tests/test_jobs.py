@@ -37,9 +37,12 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("complete", [call.args[1] for call in self.repo.write_attempt.await_args_list])
 
     async def test_empty_retrieval_stops(self):
-        with patch.object(agents, "fetch_arxiv", AsyncMock(return_value=[])):
+        with patch.object(agents, "fetch_arxiv", AsyncMock(return_value=[])), \
+                self.assertLogs(research.logger, level="ERROR") as logs:
             await research._run_in_process_job("job", self.sid, "owner")
         self.assertEqual(self.repo.write_attempt.await_args.args[1], "error")
+        self.assertRegex(logs.output[-1], r"ValueError.*agents\.py:\d+")
+        self.assertNotIn("No sources found", logs.output[-1])
 
     async def test_resume_at_writer(self):
         self.session["checkpoint"] = {"next": "paper_architect", "state": {

@@ -24,10 +24,16 @@ Use [.env.example](.env.example) as the starting point. Keep server secrets outs
 
 - Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`. Leave `SUPABASE_JWT_SECRET` blank for asymmetric signing keys. Only legacy HS256 deployments need that secret.
 - Set `WS_TICKET_SECRET` to an independent random secret shared by all workers. Generate one privately with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
-- Set `GEMINI_API_KEY` and choose a `GEMINI_PRIMARY_MODEL` enabled for your project. Optional `GEMINI_FALLBACK_MODELS` accepts a comma-separated list. Model requests, including retries and startup validation, can incur charges. Consult provider billing for actual costs. Tavily is optional.
+- Set `GEMINI_API_KEY`. The default order is `gemini-3.1-flash-lite` followed by `gemini-3.5-flash-lite`. Override it with `GEMINI_PRIMARY_MODEL` and a comma-separated `GEMINI_FALLBACK_MODELS`. An explicitly blank fallback list disables rotation. Check the deployed environment for older blank overrides. Model requests, including retries and startup validation, can incur charges. Tavily is optional.
 - Set `FRONTEND_ORIGINS` to comma-separated exact origins without a trailing slash. The example allows localhost and 127.0.0.1 on port 5173. Use your HTTPS origins and `APP_ENVIRONMENT=production` in production.
 
 Run `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`. The API process answers `GET /health`. The readiness check at `GET /ready` requires a successful database recovery check and initial model validation. It can return 503 during startup. It does not test every search provider or the storage bucket.
+
+## Gemini rate limits
+
+Startup checks and research calls share one scheduler per API process. Each default model gets at most one request every four seconds (15 RPM). When the primary is busy the client uses the first ready fallback. If both are busy it waits for the next opening. HTTP 429 puts that model on cooldown for 60 seconds. When all configured models are unavailable the request fails without looping. Each attempt counts toward the research job's call limit.
+
+Compare the settings in `app/core/llm_client.py` with [AI Studio rate limits](https://aistudio.google.com/rate-limit). Other models default to 5 RPM. Multiple processes or apps sharing one project can still reach project limits. Daily and token quotas are enforced by Google.
 
 ## Jobs and stored data
 

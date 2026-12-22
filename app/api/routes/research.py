@@ -410,15 +410,14 @@ async def run_research_pipeline(
         })
 
         if budget:
-            await supabase_repository.insert_llm_usage({
-                "session_id": session_id,
-                "owner_id": session["owner_id"],
-                "agent": "pipeline",
-                "model": settings.gemini_primary_model,
-                "input_tokens": budget.input_tokens,
-                "output_tokens": budget.output_tokens,
-                "cache_read_tokens": budget.cache_read_tokens,
-            })
+            for model, usage in budget.usage_by_model.items():
+                await supabase_repository.insert_llm_usage({
+                    "session_id": session_id,
+                    "owner_id": session["owner_id"],
+                    "agent": "pipeline",
+                    "model": model,
+                    **usage,
+                })
 
         # Replay debate entries over WebSocket for any connected clients
         for idx, _entry in enumerate(proposer_entries, start=1):
@@ -469,7 +468,12 @@ async def run_research_pipeline(
         await supabase_repository.write_attempt(session, "error", {"error": "Worker interrupted. Retry research."})
         raise
     except Exception as exc:
-        logger.error("Pipeline stopped (%s)", type(exc).__name__)
+        # Log the failure site without exception text that may contain user data.
+        origin = exc.__traceback__
+        while origin.tb_next:
+            origin = origin.tb_next
+        logger.error("Pipeline stopped (%s) at %s:%d", type(exc).__name__,
+                     Path(origin.tb_frame.f_code.co_filename).name, origin.tb_lineno)
         message = "Research could not finish. Check available sources and retry."
         if isinstance(exc, NoOutcomeEvidence):
             message = "Only fictional or no-results material was found. Try a broader question or a PDF reporting findings."

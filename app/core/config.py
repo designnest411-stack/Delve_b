@@ -32,7 +32,7 @@ class Settings(BaseSettings):
         default="gemini-3.1-flash-lite",
         description="Model available to the configured Gemini project.",
     )
-    gemini_fallback_models: list[str] = Field(default_factory=list)
+    gemini_fallback_models: list[str] = Field(default_factory=lambda: ["gemini-3.5-flash-lite"])
     llm_timeout_seconds: float = Field(
         default=120.0,
         description="Per-request timeout in seconds for Gemini API calls.",

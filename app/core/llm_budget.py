@@ -14,10 +14,20 @@ class ResearchLLMBudget:
     session_id: str
     owner_id: str
     calls: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cache_read_tokens: int = 0
+    usage_by_model: dict[str, dict[str, int]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def input_tokens(self) -> int:
+        return sum(row["input_tokens"] for row in self.usage_by_model.values())
+
+    @property
+    def output_tokens(self) -> int:
+        return sum(row["output_tokens"] for row in self.usage_by_model.values())
+
+    @property
+    def cache_read_tokens(self) -> int:
+        return sum(row["cache_read_tokens"] for row in self.usage_by_model.values())
 
 
 _budget: contextvars.ContextVar[ResearchLLMBudget | None] = contextvars.ContextVar("research_llm_budget", default=None)
@@ -36,7 +46,15 @@ def current_budget() -> ResearchLLMBudget | None:
     return _budget.get()
 
 
-async def reserve_llm_call() -> asyncio.Semaphore:
+def llm_slots() -> asyncio.Semaphore:
+    """Limit concurrent calls across jobs before selecting a model."""
+    global _global_semaphore
+    if _global_semaphore is None:
+        _global_semaphore = asyncio.Semaphore(settings.max_llm_calls_in_flight)
+    return _global_semaphore
+
+
+async def reserve_llm_call() -> None:
     """Reserve a call before it reaches Gemini API; shared across summary tasks."""
     budget = current_budget()
     if budget:
@@ -44,18 +62,15 @@ async def reserve_llm_call() -> asyncio.Semaphore:
             if budget.calls >= settings.max_llm_calls_per_job:
                 raise RuntimeError("Research job reached its LLM-call safety limit")
             budget.calls += 1
-    global _global_semaphore
-    if _global_semaphore is None:
-        _global_semaphore = asyncio.Semaphore(settings.max_llm_calls_in_flight)
-    await _global_semaphore.acquire()
-    return _global_semaphore
 
 
-async def record_usage(usage: dict) -> None:
+async def record_usage(model: str, usage: dict) -> None:
     budget = current_budget()
     if not budget:
         return
     async with budget.lock:
-        budget.input_tokens += int(usage.get("input_tokens", 0) or 0)
-        budget.output_tokens += int(usage.get("output_tokens", 0) or 0)
-        budget.cache_read_tokens += int(usage.get("cache_read_input_tokens", 0) or 0)
+        totals = budget.usage_by_model.setdefault(model, {
+            "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+        })
+        for key in totals:
+            totals[key] += int(usage.get(key) or 0)

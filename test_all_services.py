@@ -57,7 +57,7 @@ async def test_llm():
     try:
         valid = await llm_client.validate_api_key()
         if not valid:
-            return False, "Primary model unavailable"
+            return False, "No configured Gemini model available"
         prompt = "Provide a 1-sentence confirmation that the Gemini engine is online and ready for research."
         resp = await llm_client.generate_content(prompt)
         print(f"[OK] Gemini response received:\n   \"{resp.strip()}\"")
