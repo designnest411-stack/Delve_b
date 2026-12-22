@@ -14,6 +14,59 @@ from test_generate_four_papers import BIBLIOGRAPHY, MANUSCRIPT_MARKDOWN, TOPIC
 
 
 class ExportTests(unittest.TestCase):
+    def test_legacy_numbered_draft_downloads_without_rewriting_saved_data(self):
+        refs = [dict(BIBLIOGRAPHY[0], title="First study", citation_key="first"),
+                dict(BIBLIOGRAPHY[1], title="Second study", citation_key="second")]
+        draft = ('# Legacy review\n\n## Methods\n\nSee [2] and [1, 2].\n\n'
+                 '## References\n\n[1] A, "First study," 2020.\n\n[2] B, "Second study," 2021.')
+        session = {"id": "test", "topic": TOPIC, "controls": {"paper_format": "ieee"},
+                   "result": {"final_draft": draft, "bibliography": refs}}
+        pdf = PdfReader(io.BytesIO(_render_download(session, "ieee", False)))
+        self.assertIn("references", " ".join(page.extract_text() for page in pdf.pages).lower())
+        with zipfile.ZipFile(io.BytesIO(_render_download(session, "apa", True))) as bundle:
+            tex = bundle.read("main.tex").decode()
+            self.assertEqual(re.findall(r"\\cite\{([^}]+)\}", tex), ["second", "first", "second"])
+        self.assertEqual(session["result"]["final_draft"], draft)
+        self.assertNotIn("source_markdown", session["result"])
+
+    def test_legacy_references_cannot_supply_or_invent_body_citations(self):
+        ref = dict(BIBLIOGRAPHY[0], title="Actual study")
+        for body, title in [("Uncited.", "Actual study"), ("Unknown [2].", "Actual study"),
+                            ("Claim [1].", "Different study")]:
+            result = {"final_paper": f'# Study\n\n## Results\n\n{body}\n\n## References\n\n[1] A, "{title}," 2020.',
+                      "bibliography": [ref]}
+            session = {"id": "test", "controls": {}, "topic": TOPIC, "result": result}
+            for latex in (True, False):
+                with self.subTest(body=body, title=title, latex=latex), self.assertRaises(ValueError):
+                    _render_download(session, "ieee", latex)
+
+    def test_adjacent_math_operators_keep_styled_pdf(self):
+        session = {"id": "test", "topic": TOPIC, "controls": {}, "result": {
+            "source_markdown": "# Study\n\n## Methods\n\nSee [@lewis2020rag].\n\n"
+                               r"$$\theta^* = \arg\min_\theta f(\theta)$$",
+            "bibliography": BIBLIOGRAPHY,
+        }}
+        with patch("app.services.pdf_export._build_styles", side_effect=AssertionError("Unexpected fallback")):
+            self.assertTrue(_render_download(session, "ieee", False).startswith(b"%PDF"))
+
+    def test_legacy_optimizer_superscript_and_wide_table(self):
+        from app.api.routes.research import _export_markdown
+        from app.services.manuscript_builder import build_semantic_manuscript
+        from app.services.typst_renderer import TypstDocumentBuilder, get_profile
+
+        result = {"bibliography": BIBLIOGRAPHY, "final_paper": (
+            "# Study\n\n## Methods\n\nSee [1].\n\n"
+            r"$$\theta^ = \arg\min_\theta f(\theta)$$" "\n\n"
+            "| Model | Data | Cost | Score | Notes |\n|---|---|---|---|---|\n| A | B | C | D | E |"
+        )}
+        body = _export_markdown(result)
+        self.assertIn(r"\theta^* = \arg\min", body)
+        for style in ("ieee", "acm", "apa", "mla"):
+            doc = build_semantic_manuscript(topic=TOPIC, markdown=body, paper_format=style,
+                                            bibliography_data=BIBLIOGRAPHY)
+            source = TypstDocumentBuilder(doc, get_profile(style)).build_typst_source()
+            self.assertEqual('scope: "parent"' in source, style in ("ieee", "acm"))
+
     def test_downloads_use_real_sources_and_clean_up(self):
         session = {"id": "test", "controls": {}, "topic": TOPIC, "result": {
             "source_markdown": _canonical_citations(MANUSCRIPT_MARKDOWN, BIBLIOGRAPHY),

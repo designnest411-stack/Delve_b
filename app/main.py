@@ -113,7 +113,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ResearchAgent API",
     description="Autonomous Multi-Agent Deep Research & Paper Drafting System",
-    version="1.0.3",
+    version="1.0.4",
     lifespan=lifespan,
 )
 

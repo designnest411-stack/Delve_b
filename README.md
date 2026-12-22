@@ -68,6 +68,12 @@ Use the Supabase access token as a bearer token. For progress, request `POST /re
 
 Uploaded PDFs are stored separately from research sessions. Default limits are 20 PDFs per account, 20 MiB, 100 pages and 5 MiB of extracted text per PDF. Scanned images require prior OCR. Detaching removes a PDF from the current selection. `DELETE /upload/documents/{id}` removes the indexed passages and stored file, and clears affected checkpoints. Active research must finish or be cancelled first. Failed cleanup is retried. Uploads stuck in processing for an hour are marked for cleanup. Saved documents and completed manuscripts remain until deleted separately. Old exports, backups and legacy SQLite files require separate retention management.
 
+## Exporting saved papers
+
+Use `GET /research/{id}/paper.pdf` for PDF or `GET /research/{id}/latex` for a ZIP containing `main.tex` and `refs.bib`. Both accept `format=ieee`, `acm`, `apa` or `mla`.
+
+For older drafts without source Markdown, the exporter resolves numbered citations against the saved bibliography before applying the requested style. This conversion leaves the stored draft unchanged. A missing source, an ambiguous key or a conflicting numbered reference can still return HTTP 422. Review the source list before relying on a legacy draft.
+
 ## Tests
 
 ```sh

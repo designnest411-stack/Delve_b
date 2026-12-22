@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -33,7 +34,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
-from app.core.agents import _debate_snippet
+from app.core.agents import _canonical_citations, _debate_snippet, _strip_reference_tail
 from app.core.config import settings
 from app.core.auth import AuthenticatedUser, create_ws_ticket, get_current_user
 from app.core.llm_budget import activate_budget, current_budget, deactivate_budget
@@ -824,6 +825,39 @@ async def export_session_bundle(
 _export_slots = asyncio.Semaphore(2)
 
 
+def _export_markdown(result: dict) -> str:
+    """Recover citation keys from older drafts that stored only display numbers."""
+    if result.get("source_markdown"):
+        return result["source_markdown"]
+    draft = result.get("final_draft") or result.get("final_paper")
+    if not draft:
+        raise ValueError("Missing manuscript")
+    refs = result.get("bibliography")
+    if not refs:
+        return draft
+
+    body = _strip_reference_tail(draft)
+    keys = [str(ref.get("citation_key") or "").casefold() for ref in refs]
+    if not all(keys) or len(set(keys)) != len(keys):
+        raise ValueError("Missing or ambiguous citation keys")
+
+    # The saved numbered list is an independent check on the bibliography order.
+    # Never count its labels as citations or silently bind them to a different paper.
+    tail = draft[len(body):]
+    for label, entry in re.findall(r"^\[(\d+)\][ \t]+(.+)$", tail, re.MULTILINE):
+        index = int(label) - 1
+        if not 0 <= index < len(refs):
+            raise ValueError("Unknown reference number")
+        title = (refs[index].get("title") or "").strip().rstrip(".")
+        if not title or title.casefold() not in entry.casefold():
+            raise ValueError("Reference order does not match bibliography")
+    # Older math cleanup stripped the star in e.g. "$$x^* = \arg\min_x ...$$".
+    # Only restore an empty exponent at the start of an optimization equation.
+    body = re.sub(r"(\${1,2}\s*(?:\\[A-Za-z]+|[A-Za-z])\^)(?=\s*=\s*\\arg\s*\\(?:min|max)(?![A-Za-z]))",
+                  r"\1*", body)
+    return _canonical_citations(body, refs)
+
+
 def _render_download(session: dict, style: str, latex: bool) -> bytes:
     """Keep every intermediate file inside the worker's temporary directory."""
     import zipfile
@@ -832,9 +866,7 @@ def _render_download(session: dict, style: str, latex: bool) -> bytes:
     from app.services.manuscript_builder import build_semantic_manuscript
 
     result = session["result"]
-    markdown = result.get("source_markdown") or result.get("final_draft") or result.get("final_paper")
-    if not markdown:
-        raise ValueError("Missing manuscript")
+    markdown = _export_markdown(result)
     with tempfile.TemporaryDirectory(prefix="delve_export_") as tmp:
         folder = Path(tmp)
         options = dict(

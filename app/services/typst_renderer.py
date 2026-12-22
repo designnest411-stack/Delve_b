@@ -128,6 +128,8 @@ def _clean_latex_to_typst_math(latex: str) -> str:
     s = s.replace(r"\|", "||")
 
     # Functions, relations, operators
+    # Keep adjacent LaTeX operators separate when their backslashes are removed.
+    s = re.sub(r"\\arg\\(min|max)(?![A-Za-z])", r"arg \1", s)
     s = re.sub(r"\\(?:operatorname|mathrm|text|mathbf|mathit)\{([^{}]+)\}", r'"\1"', s)
     s = _clean_nested_fractions(s)
     s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
@@ -348,6 +350,11 @@ class TypstDocumentBuilder:
 
 
         # Figure and Table supplements
+        self.lines.append('#show figure.where(kind: table): set par(justify: false)')
+        if self.profile.geometry.columns == 2:
+            self.lines.append('#show figure.where(kind: table): set text(size: 8pt)')
+        else:
+            self.lines.append('#show figure.where(kind: table): set block(breakable: true)')
         if self.profile.name == "ieee":
             self.lines.append('#show figure.where(kind: image): set figure(supplement: [Fig.])')
             self.lines.append('#show figure.where(kind: table): set figure(supplement: [TABLE])')
@@ -506,7 +513,10 @@ class TypstDocumentBuilder:
         col_spec = ", ".join(["1fr"] * num_cols)
         label_tag = f" <{tbl.label or tbl.id}>" if (tbl.label or tbl.id) else ""
 
-        self.lines.append(f"#figure(\n  table(\n    columns: ({col_spec}),\n    stroke: (x, y) => if y == 0 {{ (bottom: 0.8pt + black, top: 1pt + black) }} else if y == 1 {{ (bottom: 0.5pt + black) }} else {{ none }},")
+        self.lines.append("#figure(")
+        if self.profile.geometry.columns == 2 and num_cols >= 4:
+            self.lines.append('  scope: "parent", placement: auto,')
+        self.lines.append(f"  table(\n    columns: ({col_spec}),\n    stroke: (x, y) => if y == 0 {{ (bottom: 0.8pt + black, top: 1pt + black) }} else if y == 1 {{ (bottom: 0.5pt + black) }} else {{ none }},")
         
         # Headers
         header_cells = [f"[#strong[{_escape_typst_text(h, valid_labels=self.valid_labels)}]]" for h in tbl.headers]
