@@ -36,6 +36,8 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
             model = request.url.path.split("/")[-1].split(":")[0]
             self.requests.append(model)
             status = self.statuses.pop(0) if self.statuses else 200
+            if isinstance(status, httpx.RequestError):
+                raise status
             return httpx.Response(status, json={
                 "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
                 "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 2},
@@ -45,6 +47,11 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_fallback_after_429(self):
         self.statuses = [429, 200]
+        self.assertEqual(await self.client.generate_content("test"), "ok")
+        self.assertEqual(self.requests, ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
+
+    async def test_read_timeout_uses_next_model(self):
+        self.statuses = [httpx.ReadTimeout("primary timed out"), 200]
         self.assertEqual(await self.client.generate_content("test"), "ok")
         self.assertEqual(self.requests, ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
 
